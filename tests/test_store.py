@@ -6,7 +6,7 @@ import duckdb
 import pytest
 
 from insights import store as store_module
-from insights.domain import Anomaly, Event, Issue, IssueStatus
+from insights.domain import Anomaly, Event, Issue, IssueStatus, RelatedGroup
 from insights.store import ROWS_PER_INSERT, Store
 
 FIRST_SEEN = datetime(2026, 10, 1, 8, 0, tzinfo=UTC)
@@ -75,7 +75,13 @@ def test_create_schema_creates_tables_and_indexes(store):
     tables = fetch_all(store, "SELECT table_name FROM duckdb_tables() ORDER BY table_name")
     indexes = fetch_all(store, "SELECT index_name FROM duckdb_indexes() ORDER BY index_name")
 
-    assert tables == [("anomalies",), ("events",), ("issues",), ("sim_event_failures",)]
+    assert tables == [
+        ("anomalies",),
+        ("events",),
+        ("issues",),
+        ("related_groups",),
+        ("sim_event_failures",),
+    ]
     assert indexes == [("events_issue_id_idx",), ("events_occurred_at_idx",)]
 
 
@@ -355,3 +361,108 @@ def test_replace_anomalies_handles_more_rows_than_one_statement(store):
 
     assert store.replace_anomalies("zscore", anomalies) == ROWS_PER_INSERT + 1
     assert count_rows(store, "anomalies") == ROWS_PER_INSERT + 1
+
+
+def make_group(issue_ids, **changes):
+    values = {"group_id": 1, "method": "tfidf", "threshold": 0.5, "issue_ids": tuple(issue_ids)}
+    return RelatedGroup(**(values | changes))
+
+
+def test_issues_returns_every_stored_issue_ordered_by_application_and_environment(store):
+    staging = make_issue(environment="staging")
+    catalog = make_issue(application="catalog-service")
+    checkout = make_issue()
+    store.upsert_issues([staging, catalog, checkout], SYNCED_AT)
+
+    assert store.issues() == [catalog, checkout, staging]
+
+
+def test_issues_is_empty_without_issues(store):
+    assert store.issues() == []
+
+
+def test_sample_events_keeps_the_newest_events_of_each_issue(store):
+    first, second = make_issue(), make_issue()
+    times = [FIRST_SEEN + timedelta(hours=hours) for hours in range(3)]
+    first_events = [make_event(first.id, occurred_at=moment) for moment in times]
+    second_event = make_event(second.id, context={"region": "eu"})
+    store.insert_events([*first_events, second_event])
+
+    samples = store.sample_events(2)
+
+    assert samples == {first.id: first_events[:0:-1], second.id: [second_event]}
+
+
+def test_sample_events_rejects_a_limit_below_one(store):
+    with pytest.raises(ValueError, match="at least 1"):
+        store.sample_events(0)
+
+
+def test_issue_failure_ids_maps_each_issue_to_the_failures_of_its_events(store):
+    first, second = make_issue(), make_issue()
+    events = [make_event(first.id), make_event(first.id), make_event(second.id)]
+    store.insert_events(events)
+    store.insert_event_failures(
+        {events[0].id: "db-refused", events[1].id: "db-timeout", events[2].id: "db-refused"}
+    )
+
+    assert store.issue_failure_ids() == {
+        first.id: {"db-refused", "db-timeout"},
+        second.id: {"db-refused"},
+    }
+
+
+def test_issue_failure_ids_leaves_out_issues_without_simulated_failures(store):
+    store.insert_events([make_event(uuid4())])
+
+    assert store.issue_failure_ids() == {}
+
+
+def test_replace_related_groups_stores_one_row_per_issue(store):
+    first = make_group(sorted([uuid4(), uuid4()]))
+    second = make_group(sorted([uuid4(), uuid4(), uuid4()]), group_id=2)
+
+    written = store.replace_related_groups("tfidf", [first, second])
+
+    assert written == 5
+    assert count_rows(store, "related_groups") == 5
+    assert store.related_groups("tfidf") == [first, second]
+
+
+def test_related_groups_round_trip_every_field(store):
+    group = make_group(sorted([uuid4(), uuid4()]), group_id=7, threshold=0.35)
+    store.replace_related_groups("tfidf", [group])
+
+    assert store.related_groups("tfidf") == [group]
+
+
+def test_replace_related_groups_removes_earlier_groups_of_the_same_method(store):
+    store.replace_related_groups("tfidf", [make_group([uuid4(), uuid4()])])
+    newer = make_group(sorted([uuid4(), uuid4()]), threshold=0.6)
+
+    store.replace_related_groups("tfidf", [newer])
+
+    assert store.related_groups("tfidf") == [newer]
+
+
+def test_replace_related_groups_keeps_groups_of_other_methods(store):
+    other = make_group(sorted([uuid4(), uuid4()]), method="embeddings")
+    store.replace_related_groups("embeddings", [other])
+
+    store.replace_related_groups("tfidf", [])
+
+    assert store.related_groups("embeddings") == [other]
+    assert store.related_groups("tfidf") == []
+
+
+def test_replace_related_groups_rejects_groups_of_another_method(store):
+    with pytest.raises(ValueError, match="embeddings"):
+        store.replace_related_groups("tfidf", [make_group([uuid4()], method="embeddings")])
+
+
+def test_replace_related_groups_rejects_an_issue_in_two_groups(store):
+    shared = uuid4()
+    groups = [make_group([shared, uuid4()]), make_group([shared, uuid4()], group_id=2)]
+
+    with pytest.raises(ValueError, match="more than one"):
+        store.replace_related_groups("tfidf", groups)

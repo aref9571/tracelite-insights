@@ -7,7 +7,7 @@ from uuid import UUID
 
 import duckdb
 
-from insights.domain import Anomaly, Event, Issue
+from insights.domain import Anomaly, Event, Issue, RelatedGroup
 
 ROWS_PER_INSERT = 500
 
@@ -56,11 +56,21 @@ CREATE_ANOMALIES_TABLE = (
     "score DOUBLE NOT NULL)"
 )
 
+CREATE_RELATED_GROUPS_TABLE = (
+    "CREATE TABLE IF NOT EXISTS related_groups ("
+    "group_id INTEGER NOT NULL, "
+    "issue_id UUID NOT NULL, "
+    "threshold DOUBLE NOT NULL, "
+    "method VARCHAR NOT NULL, "
+    "PRIMARY KEY (method, issue_id))"
+)
+
 SCHEMA_STATEMENTS = (
     CREATE_ISSUES_TABLE,
     CREATE_EVENTS_TABLE,
     CREATE_SIM_EVENT_FAILURES_TABLE,
     CREATE_ANOMALIES_TABLE,
+    CREATE_RELATED_GROUPS_TABLE,
     "CREATE INDEX IF NOT EXISTS events_issue_id_idx ON events (issue_id)",
     "CREATE INDEX IF NOT EXISTS events_occurred_at_idx ON events (occurred_at)",
 )
@@ -95,6 +105,14 @@ EVENT_COLUMNS = (
 SIM_EVENT_FAILURE_COLUMNS = ("event_id", "failure_id")
 
 ANOMALY_COLUMNS = ("detector", "series_key", "hour", "count", "expected", "score")
+
+RELATED_GROUP_COLUMNS = ("group_id", "issue_id", "threshold", "method")
+
+SAMPLE_EVENTS_QUERY = (
+    f"SELECT {', '.join(EVENT_COLUMNS)} FROM ("
+    "SELECT *, row_number() OVER (PARTITION BY issue_id ORDER BY occurred_at DESC, id) AS rank "
+    "FROM events) WHERE rank <= ? ORDER BY issue_id, rank"
+)
 
 ISSUE_UPSERT_ACTION = "ON CONFLICT (id) DO UPDATE SET " + ", ".join(
     f"{column} = excluded.{column}" for column in ISSUE_COLUMNS if column != "id"
@@ -138,15 +156,52 @@ class Store:
     def replace_anomalies(self, detector: str, anomalies: Sequence[Anomaly]) -> int:
         check_anomalies(detector, anomalies)
         rows = [anomaly_row(anomaly) for anomaly in anomalies]
-        self.connection.begin()
-        try:
-            self.connection.execute("DELETE FROM anomalies WHERE detector = ?", [detector])
-            written = self.write_rows("anomalies", ANOMALY_COLUMNS, rows, "")
-        except Exception:
-            self.connection.rollback()
-            raise
-        self.connection.commit()
-        return written
+        return self.replace_rows("anomalies", "detector", detector, ANOMALY_COLUMNS, rows)
+
+    def replace_related_groups(self, method: str, groups: Sequence[RelatedGroup]) -> int:
+        check_related_groups(method, groups)
+        rows = [row for group in groups for row in related_group_rows(group)]
+        return self.replace_rows("related_groups", "method", method, RELATED_GROUP_COLUMNS, rows)
+
+    def issues(self) -> list[Issue]:
+        columns = [column for column in ISSUE_COLUMNS if column != "synced_at"]
+        rows = self.connection.execute(
+            f"SELECT {', '.join(columns)} FROM issues ORDER BY application, environment, id"
+        ).fetchall()
+        return [Issue(**dict(zip(columns, row, strict=True))) for row in rows]
+
+    def sample_events(self, limit_per_issue: int) -> dict[UUID, list[Event]]:
+        if limit_per_issue < 1:
+            raise ValueError("limit_per_issue must be at least 1")
+        rows = self.connection.execute(SAMPLE_EVENTS_QUERY, [limit_per_issue]).fetchall()
+        samples: dict[UUID, list[Event]] = {}
+        for row in rows:
+            event = event_from_row(row)
+            samples.setdefault(event.issue_id, []).append(event)
+        return samples
+
+    def issue_failure_ids(self) -> dict[UUID, set[str]]:
+        rows = self.connection.execute(
+            "SELECT DISTINCT events.issue_id, sim_event_failures.failure_id FROM events "
+            "JOIN sim_event_failures ON sim_event_failures.event_id = events.id"
+        ).fetchall()
+        failure_ids: dict[UUID, set[str]] = {}
+        for issue_id, failure_id in rows:
+            failure_ids.setdefault(issue_id, set()).add(failure_id)
+        return failure_ids
+
+    def related_groups(self, method: str) -> list[RelatedGroup]:
+        rows = self.connection.execute(
+            "SELECT group_id, threshold, list(issue_id ORDER BY issue_id) FROM related_groups "
+            "WHERE method = ? GROUP BY group_id, threshold ORDER BY group_id",
+            [method],
+        ).fetchall()
+        return [
+            RelatedGroup(
+                group_id=group_id, method=method, threshold=threshold, issue_ids=tuple(issue_ids)
+            )
+            for group_id, threshold, issue_ids in rows
+        ]
 
     def newest_received_at(self, issue_id: UUID) -> datetime | None:
         row = self.connection.execute(
@@ -161,6 +216,24 @@ class Store:
     def last_seen_by_issue(self) -> dict[UUID, datetime]:
         rows = self.connection.execute("SELECT id, last_seen_at FROM issues").fetchall()
         return dict(rows)
+
+    def replace_rows(
+        self,
+        table: str,
+        key_column: str,
+        key: str,
+        columns: Sequence[str],
+        rows: Sequence[Sequence[Any]],
+    ) -> int:
+        self.connection.begin()
+        try:
+            self.connection.execute(f"DELETE FROM {table} WHERE {key_column} = ?", [key])
+            written = self.write_rows(table, columns, rows, "")
+        except Exception:
+            self.connection.rollback()
+            raise
+        self.connection.commit()
+        return written
 
     def insert_rows(
         self,
@@ -253,3 +326,25 @@ def anomaly_row(anomaly: Anomaly) -> tuple[Any, ...]:
         anomaly.expected,
         anomaly.score,
     )
+
+
+def event_from_row(row: Sequence[Any]) -> Event:
+    values = dict(zip(EVENT_COLUMNS, row, strict=True))
+    if values["context"] is not None:
+        values["context"] = json.loads(values["context"])
+    return Event(**values)
+
+
+def check_related_groups(method: str, groups: Sequence[RelatedGroup]) -> None:
+    other_methods = {group.method for group in groups} - {method}
+    if other_methods:
+        raise ValueError(f"Expected only {method!r} groups, got {sorted(other_methods)}")
+    issue_ids = [issue_id for group in groups for issue_id in group.issue_ids]
+    if len(set(issue_ids)) != len(issue_ids):
+        raise ValueError("An issue appears in more than one related group")
+
+
+def related_group_rows(group: RelatedGroup) -> list[tuple[Any, ...]]:
+    return [
+        (group.group_id, issue_id, group.threshold, group.method) for issue_id in group.issue_ids
+    ]

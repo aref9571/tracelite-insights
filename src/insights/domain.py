@@ -76,3 +76,12 @@ class Anomaly(BaseModel):
     count: int
     expected: float
     score: float
+
+
+class RelatedGroup(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    group_id: int
+    method: str
+    threshold: float
+    issue_ids: tuple[UUID, ...]
