@@ -96,12 +96,13 @@ insights load data/sim-1/
 
 The loader groups events into issues the way TraceLite does: one issue per application, environment and fingerprint, where the fingerprint is a SHA-256 hash of the exception type and the `class.method` names of the stack frames (see TraceLite's ADR 0002). Issue and event ids are UUIDs derived from that content, so loading the same folder again adds nothing. Without TraceLite there is no receive time, so `received_at` is the event's `occurredAt`.
 
-The database has three tables:
+The database has five tables:
 
 - `issues`: one row per issue, with its occurrence count and first and last seen times.
 - `events`: one row per event, linked to its issue by `issue_id`.
 - `sim_event_failures`: the failure type behind each simulated event, used only for evaluation.
 - `anomalies`: the hours flagged by `insights detect`.
+- `related_groups`: the groups of related issues found by `insights related`.
 
 ## Sending simulated events to TraceLite
 
@@ -162,6 +163,21 @@ The `seasonal` detector compares each hour with the same hour of the week in the
 
 The `isolation` detector is an isolation forest from scikit-learn. For every hour it builds six features: the count, the count minus the median of the same hour of the day and day type in the training window, the ratio to the mean of the previous 24 hours, the hour of the day as sine and cosine, and a weekend flag. It fits 100 trees with a fixed random state on the first 14 days of each series and scores the later hours with `-decision_function`, so a higher score means a more unusual hour. The first 14 days have no score. An hour is flagged only if its score reaches the threshold and its count is above the expected count.
 
+## Finding related issues
+
+`insights related` looks for issues that probably share a root cause although TraceLite keeps them apart, for example one database outage that surfaces as `PSQLException` in one place and as `SQLTransientConnectionException` in another:
+
+```bash
+insights related --threshold 0.2
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--threshold` | `0.2` | Cosine similarity from 0 to 1 at or above which two issues are connected |
+| `--database` | `INSIGHTS_DATABASE_PATH` | DuckDB database file; it must already exist |
+
+Each issue becomes one normalised text: the words of its exception type, its messages with ids, numbers, hosts and durations replaced by tokens such as `<num>` and `<host>`, and the `Class.method` names of its application stack frames, taken from its 10 newest events. A TF-IDF vectoriser over single words and word pairs turns the texts into vectors, and the cosine similarity of two vectors says how much wording two issues share. Issues of the same application and environment whose similarity reaches the threshold are connected, and connected issues form a group, also through chains of issues. Each run replaces the earlier groups in the `related_groups` table; issues without a similar partner are not stored.
+
 ## Evaluating detectors
 
 `insights evaluate` measures a detector against the incidents of the simulator. For each seed it simulates 28 days, loads them into a temporary DuckDB database, runs the detector and compares the flagged hours with `truth.json`:
@@ -190,6 +206,13 @@ insights tune --seeds 1,6,7,8,9 --detector seasonal --days 56
 ```
 
 `--seeds` defaults to `1,6,7,8,9`; `--detector`, `--days` and `--end` have the same meaning and defaults as in `insights evaluate`. When several thresholds share the best F1, the lowest one is chosen.
+
+`insights evaluate --related` measures the related-issue groups instead of a detector. For each seed it simulates the period, builds the groups at every threshold from 0.1 to 0.9 in steps of 0.05 and compares them with the failure families in `truth.json`, pair by pair. It prints one line per seed at the chosen threshold and a table with the mean ± standard deviation of pairwise precision, recall and F1, the number of groups and the number of predicted pairs per threshold. `--seeds`, `--days`, `--end` and `--plots` work as above (`--plots` writes `related-precision-recall.png`); `--detector` and `--threshold` are not used. `insights tune --related` prints the same table for the tuning seeds and names the threshold with the best mean F1:
+
+```bash
+insights tune --related --seeds 1,6,7,8,9
+insights evaluate --related --seeds 2,3,4,5 --plots docs/img
+```
 
 `insights dispersion` measures how far the simulated hourly counts are from a Poisson distribution, as the ratio of variance to mean for the whole series and for the same hour of the week:
 

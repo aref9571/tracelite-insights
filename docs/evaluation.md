@@ -1,6 +1,6 @@
 # Evaluation
 
-This file records how well the detectors find the incidents of the simulator. Every number comes from `insights evaluate` and can be reproduced with the command given above its table.
+This file records how well the detectors find the incidents of the simulator and how well related issues are found. Every number comes from `insights evaluate` and can be reproduced with the command given above its table.
 
 ## Method
 
@@ -249,3 +249,88 @@ Each run writes two files into the folder: `series-alerts-<detector>.png` and `p
 In this series 4 incidents are drawn. The z-score detector flags the incident of 14 September with 2 hours and the one of 19 October with 3 hours, and nothing else. The seasonal detector cannot score the 14 September incident, which lies in its 3-week warm-up; it flags the 19 October incident with 3 hours and raises one false alert on 6 October. The two incidents of 9 September and 13 October stay below the threshold for both detectors. The isolation forest flags nothing in this series: the scores of the 14 September incident are 0.20 and 0.20, and those of the 19 October incident reach 0.22, all under the threshold of 0.225.
 
 [statistics.md](statistics.md) explains the scores, the variance-to-mean ratio of the simulated counts and how to read the precision and recall curve.
+
+## Related issues
+
+TraceLite groups events by exception type and stack frames. When one root cause fails with different exception types or along different call paths, it becomes several issues. The simulator has 12 such failure families with 2 or 3 failure types each, and 15 unrelated failure types. `insights related` tries to find the issues of one family again by comparing their text.
+
+### Method
+
+1. Every issue becomes one document: the words of its exception type, of each distinct templated message (the issue message and the messages of its 10 newest events) and of the application stack frames of those events (`related/normalise.py`, Day 14).
+2. A TF-IDF vectoriser from scikit-learn turns each document into a vector over single words and pairs of neighbouring words, with sublinear term frequency (`1 + log(tf)`). A word that appears in almost every document, such as `exception` or `servlet`, gets a low weight; a word that appears in few documents, such as `hikari` or `ldap`, gets a high one.
+3. The cosine similarity of every pair of vectors gives a number from 0 (no shared word) to 1 (the same words in the same proportions).
+4. Two issues are connected when their similarity is at or above the threshold and they belong to the same application and environment. A union-find structure joins connected issues into groups (connected components), and `insights related` stores every group of two or more issues in the table `related_groups`.
+
+### Metric
+
+The evaluation counts pairs of issues. A pair is truly related when the failure types behind both issues belong to the same family in `truth.json`; a pair is predicted as related when both issues end up in the same group. Pairwise precision is the share of predicted pairs that are truly related, pairwise recall the share of truly related pairs that were predicted, and F1 their harmonic mean. With nothing predicted, precision is 0, as in the detector tables.
+
+Each seed has 43 issues (one per failure type) and 903 pairs, of which 20 are truly related. One of them, the message broker family, joins an issue of `catalog-service` and one of `checkout-service`. Groups never cross an application and environment, so that pair cannot be found and the highest reachable recall is 0.95.
+
+### Choosing the threshold
+
+The sweep runs from 0.1 to 0.9 in steps of 0.05 on the tuning seeds:
+
+```bash
+insights tune --related --seeds 1,6,7,8,9
+```
+
+| Threshold | Precision | Recall | F1 | Groups | Predicted pairs |
+|--:|--:|--:|--:|--:|--:|
+| 0.1 | 0.18 ± 0.00 | 0.75 ± 0.00 | 0.29 ± 0.00 | 7.00 ± 0.00 | 83.00 ± 0.00 |
+| 0.15 | 0.29 ± 0.00 | 0.50 ± 0.00 | 0.36 ± 0.00 | 8.00 ± 0.00 | 35.00 ± 0.00 |
+| 0.2 | 0.62 ± 0.00 | 0.40 ± 0.00 | 0.48 ± 0.00 | 8.00 ± 0.00 | 13.00 ± 0.00 |
+| 0.25 | 1.00 ± 0.00 | 0.25 ± 0.00 | 0.40 ± 0.00 | 5.00 ± 0.00 | 5.00 ± 0.00 |
+| 0.3 | 1.00 ± 0.00 | 0.15 ± 0.00 | 0.26 ± 0.00 | 3.00 ± 0.00 | 3.00 ± 0.00 |
+| 0.35 | 1.00 ± 0.00 | 0.15 ± 0.00 | 0.26 ± 0.00 | 3.00 ± 0.00 | 3.00 ± 0.00 |
+| 0.4 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+| 0.45 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+| 0.5 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+| 0.55 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+| 0.6 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+| 0.65 | 1.00 ± 0.00 | 0.05 ± 0.00 | 0.10 ± 0.00 | 1.00 ± 0.00 | 1.00 ± 0.00 |
+| 0.7 | 1.00 ± 0.00 | 0.05 ± 0.00 | 0.10 ± 0.00 | 1.00 ± 0.00 | 1.00 ± 0.00 |
+| 0.75 | 1.00 ± 0.00 | 0.05 ± 0.00 | 0.10 ± 0.00 | 1.00 ± 0.00 | 1.00 ± 0.00 |
+| 0.8 | 1.00 ± 0.00 | 0.05 ± 0.00 | 0.10 ± 0.00 | 1.00 ± 0.00 | 1.00 ± 0.00 |
+| 0.85 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
+| 0.9 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
+
+The best mean F1 is at threshold 0.2 (`RELATED_THRESHOLD` in `cli.py`).
+
+### Results on seeds 2 to 5
+
+```bash
+insights evaluate --related --seeds 2,3,4,5 --plots docs/img
+```
+
+| Threshold | Precision | Recall | F1 | Groups | Predicted pairs |
+|--:|--:|--:|--:|--:|--:|
+| 0.1 | 0.18 ± 0.00 | 0.75 ± 0.00 | 0.29 ± 0.00 | 7.00 ± 0.00 | 83.00 ± 0.00 |
+| 0.15 | 0.27 ± 0.04 | 0.53 ± 0.05 | 0.35 ± 0.02 | 7.75 ± 0.50 | 40.25 ± 10.50 |
+| 0.2 | 0.62 ± 0.00 | 0.40 ± 0.00 | 0.48 ± 0.00 | 8.00 ± 0.00 | 13.00 ± 0.00 |
+| 0.25 | 1.00 ± 0.00 | 0.25 ± 0.00 | 0.40 ± 0.00 | 5.00 ± 0.00 | 5.00 ± 0.00 |
+| 0.3 | 1.00 ± 0.00 | 0.15 ± 0.00 | 0.26 ± 0.00 | 3.00 ± 0.00 | 3.00 ± 0.00 |
+| 0.35 | 1.00 ± 0.00 | 0.15 ± 0.00 | 0.26 ± 0.00 | 3.00 ± 0.00 | 3.00 ± 0.00 |
+| 0.4 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+| 0.45 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+| 0.5 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+| 0.55 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+| 0.6 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+| 0.65 | 1.00 ± 0.00 | 0.05 ± 0.00 | 0.10 ± 0.00 | 1.00 ± 0.00 | 1.00 ± 0.00 |
+| 0.7 | 1.00 ± 0.00 | 0.05 ± 0.00 | 0.10 ± 0.00 | 1.00 ± 0.00 | 1.00 ± 0.00 |
+| 0.75 | 1.00 ± 0.00 | 0.05 ± 0.00 | 0.10 ± 0.00 | 1.00 ± 0.00 | 1.00 ± 0.00 |
+| 0.8 | 1.00 ± 0.00 | 0.05 ± 0.00 | 0.10 ± 0.00 | 1.00 ± 0.00 | 1.00 ± 0.00 |
+| 0.85 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
+| 0.9 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
+
+At the chosen threshold of 0.2, every report seed gives the same result: 8 groups with 13 pairs, 8 of the 20 related pairs found and 5 wrong pairs (precision 0.62, recall 0.40, F1 0.48).
+
+![Pairwise precision, recall and F1 over the threshold sweep](img/related-precision-recall.png)
+
+Observations:
+
+- **The standard deviation is almost always 0, and that is not a sign of a stable method.** The simulator uses the same 43 failure types with the same message templates and stack frames for every seed; a seed changes only the variable parts of the messages (ids, durations, hosts) and the incidents. Normalisation removes those variable parts, so the documents, and with them the groups, are nearly the same for every seed. Only the threshold 0.15 differs between seeds. On seed 5 one sampled payment id has no letter among its hex digits, so it is templated as `<num>` instead of `<hex>`, the `PaymentFailedException` document gets a second template, and its similarities move by about 0.02. Tuning on seeds 1, 6, 7, 8 and 9 and reporting on seeds 2 to 5 therefore does not test the method on unseen failure types. A fair test would need failure families the threshold was not tuned on.
+- **High thresholds are precise but find little.** From 0.25 to 0.8 every predicted pair is right, but at most 5 of the 20 pairs are found. Issues of one family often share few words: `RedisConnectionFailureException` in `ProductCache.get` and `RedisCommandTimeoutException` in `PriceCache.lookup` share little more than `redis` and `cache`, and their messages are different sentences.
+- **Low thresholds over-merge through chains.** Connected components are transitive: if A is similar to B and B to C, then A and C are in one group even when A and C have nothing in common. At 0.15 on seed 2, one group in `checkout-service` production holds 7 issues of three families and one unrelated failure, because database, payment and message broker errors share words such as `connection` and `timed out after` and the frame `OrderService.placeOrder`. One more issue in a chain adds a wrong pair with every member, so the predicted pairs grow from 13 at 0.2 to about 40 at 0.15 and 83 at 0.1, while recall rises much more slowly.
+- **The 5 wrong pairs at 0.2** come from three groups: `ProductNotFoundException` with `RedisConnectionFailureException` (both pass through `ProductService.findBySku`), `IllegalStateException` with `IllegalArgumentException` in the checkout cart (both thrown through `CartController`), and the message broker issue `AmqpConnectException`, which shares the frame `OrderService.placeOrder` with the payment read timeout, joins the three payment gateway issues and adds 3 wrong pairs at once.
+- **The misses are pairs whose wording differs**, for example `InvalidTokenException` and `SignatureException` of the signing key rotation, or `HttpServerErrorException$BadGateway` and `IOException: Premature EOF` of the image CDN. Their link is the root cause, which is not in the words. Day 16 compares sentence embeddings, which can relate words with a similar meaning, on the same pairs.
