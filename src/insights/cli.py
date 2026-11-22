@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
+from uuid import UUID
 
 import httpx
 import typer
@@ -13,6 +14,7 @@ from insights.detection.base import Detector, find_anomalies
 from insights.detection.isolation import IsolationForestDetector
 from insights.detection.seasonal import SeasonalRobust
 from insights.detection.zscore import RollingZScore
+from insights.domain import Issue
 from insights.evaluation.dispersion import dispersion
 from insights.evaluation.incidents import (
     Evaluation,
@@ -21,7 +23,22 @@ from insights.evaluation.incidents import (
     read_truth,
     threshold_sweep,
 )
-from insights.evaluation.plots import plot_precision_recall, plot_series_with_alerts
+from insights.evaluation.pairs import (
+    RELATED_F1_COLUMN,
+    RELATED_SWEEP,
+    RelatedEvaluation,
+    best_related_row,
+    issue_families,
+    read_failure_families,
+    related_rows,
+    related_sweep,
+    related_table,
+)
+from insights.evaluation.plots import (
+    plot_precision_recall,
+    plot_related_sweep,
+    plot_series_with_alerts,
+)
 from insights.evaluation.report import (
     F1_COLUMN,
     ReportRow,
@@ -32,6 +49,8 @@ from insights.evaluation.report import (
     summarise,
 )
 from insights.loader import load_simulation
+from insights.related import tfidf
+from insights.related.groups import issue_documents, related_groups
 from insights.series import Series, event_period, hourly_counts
 from insights.simulator.scenarios import MINIMUM_DAYS, default_catalogue
 from insights.simulator.sender import (
@@ -62,6 +81,8 @@ SWEEP_THRESHOLDS = {
     "isolation": tuple(round(0.025 * step, 3) for step in range(13)),
 }
 CHOSEN_THRESHOLDS = {"zscore": 4.5, "seasonal": 4.5, "isolation": 0.225}
+RELATED_THRESHOLD = 0.2
+RELATED_PLOT_FILE = "related-precision-recall.png"
 
 
 @app.callback()
@@ -196,6 +217,37 @@ def detect_command(
     )
 
 
+@app.command("related")
+def related_command(
+    threshold: Annotated[
+        float,
+        typer.Option(min=0.0, max=1.0, help="Cosine similarity at or above which issues connect."),
+    ] = RELATED_THRESHOLD,
+    database: Annotated[
+        Path | None,
+        typer.Option(help="DuckDB database file. Defaults to INSIGHTS_DATABASE_PATH."),
+    ] = None,
+) -> None:
+    database_path = database or get_settings().database_path
+    if not database_path.exists():
+        typer.echo(f"Error: database {database_path} does not exist", err=True)
+        raise typer.Exit(1)
+    with Store(database_path) as store:
+        store.create_schema()
+        issues, documents = issue_documents(store)
+        if not issues:
+            typer.echo(f"No issues in {database_path}; nothing to compare")
+            return
+        similarity = tfidf.similarity_matrix(documents)
+        groups = related_groups(issues, similarity, threshold, tfidf.METHOD)
+        store.replace_related_groups(tfidf.METHOD, groups)
+    grouped = sum(len(group.issue_ids) for group in groups)
+    typer.echo(
+        f"Stored {len(groups)} related groups with {grouped} of {len(issues)} issues "
+        f"at threshold {threshold:g} in {database_path}"
+    )
+
+
 @app.command("evaluate")
 def evaluate_command(
     seeds: Annotated[
@@ -216,6 +268,9 @@ def evaluate_command(
     plots: Annotated[
         Path | None, typer.Option(help="Folder for the PNG plots; no plots are drawn without it.")
     ] = None,
+    related: Annotated[
+        bool, typer.Option("--related", help="Evaluate related-issue groups instead.")
+    ] = False,
 ) -> None:
     check_detector(detector)
     try:
@@ -224,6 +279,9 @@ def evaluate_command(
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(1) from error
     end_hour = start_of_hour(end.replace(tzinfo=UTC))
+    if related:
+        evaluate_related(seed_list, days, end_hour, plots)
+        return
     simulations = [simulate_series(seed, days, end_hour) for seed in seed_list]
     evaluations = []
     for seed, (series_list, truth) in zip(seed_list, simulations, strict=True):
@@ -252,6 +310,9 @@ def tune_command(
     end: Annotated[
         datetime, typer.Option(help="End of the simulated period in UTC.")
     ] = EVALUATION_END,
+    related: Annotated[
+        bool, typer.Option("--related", help="Tune the related-issue threshold instead.")
+    ] = False,
 ) -> None:
     check_detector(detector)
     try:
@@ -260,6 +321,9 @@ def tune_command(
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(1) from error
     end_hour = start_of_hour(end.replace(tzinfo=UTC))
+    if related:
+        tune_related(seed_list, days, end_hour)
+        return
     simulations = [simulate_series(seed, days, end_hour) for seed in seed_list]
     rows = sweep_rows(detector, simulations)
     best = best_row(rows)
@@ -296,6 +360,47 @@ def dispersion_command(
         for series in series_list:
             measured.setdefault(series.key, []).append(dispersion(series, truth.incidents))
     typer.echo(dispersion_table(measured), nl=False)
+
+
+def evaluate_related(
+    seed_list: list[int], days: int, end_hour: datetime, plots: Path | None
+) -> None:
+    sweeps = []
+    for seed in seed_list:
+        sweep = simulate_related_sweep(seed, days, end_hour)
+        typer.echo(related_seed_summary(seed, sweep))
+        sweeps.append(sweep)
+    rows = related_rows(sweeps)
+    typer.echo("")
+    typer.echo(related_table(rows), nl=False)
+    if plots is not None:
+        path = plots / RELATED_PLOT_FILE
+        plot_related_sweep(rows, RELATED_THRESHOLD, path)
+        typer.echo(f"Wrote {path}")
+
+
+def tune_related(seed_list: list[int], days: int, end_hour: datetime) -> None:
+    rows = related_rows([simulate_related_sweep(seed, days, end_hour) for seed in seed_list])
+    best = best_related_row(rows)
+    typer.echo(related_table(rows), nl=False)
+    typer.echo("")
+    seed_text = ",".join(map(str, seed_list))
+    typer.echo(
+        f"Best mean F1 for related issues on seeds {seed_text}: threshold {best.threshold:g} "
+        f"(F1 {best.summaries[RELATED_F1_COLUMN].mean:.2f})"
+    )
+
+
+def related_seed_summary(seed: int, sweep: list[RelatedEvaluation]) -> str:
+    chosen = next(point for point in sweep if point.threshold == RELATED_THRESHOLD)
+    pairs = chosen.pairs
+    related_count = pairs.true_positives + pairs.false_negatives
+    return (
+        f"Seed {seed} at threshold {RELATED_THRESHOLD:g}: precision {pairs.precision:.2f}, "
+        f"recall {pairs.recall:.2f}, F1 {pairs.f1:.2f}, "
+        f"{pairs.true_positives} of {related_count} related pairs found, "
+        f"{pairs.false_positives} wrong pairs in {chosen.groups} groups"
+    )
 
 
 def dispersion_table(measured: dict[tuple, list]) -> str:
@@ -381,6 +486,29 @@ def simulate_series(seed: int, days: int, end: datetime) -> tuple[list[Series], 
             load_simulation(store, sim_dir, datetime.now(UTC))
             series_list = hourly_counts(store, truth.start, truth.end)
     return series_list, truth
+
+
+def simulate_related_sweep(seed: int, days: int, end: datetime) -> list[RelatedEvaluation]:
+    issues, documents, families = simulate_issue_documents(seed, days, end)
+    similarity = tfidf.similarity_matrix(documents)
+    return related_sweep(issues, similarity, families, RELATED_SWEEP, tfidf.METHOD)
+
+
+def simulate_issue_documents(
+    seed: int, days: int, end: datetime
+) -> tuple[list[Issue], list[str], dict[UUID, set[str]]]:
+    start = end - timedelta(days=days)
+    catalogue = default_catalogue(seed, start, end)
+    events = simulate(catalogue, start, end, seed)
+    with TemporaryDirectory() as work_dir:
+        sim_dir = Path(work_dir) / "sim"
+        write_simulation(sim_dir, catalogue, events, seed, start, end)
+        failure_families = read_failure_families(sim_dir / TRUTH_FILE)
+        with Store(Path(work_dir) / "insights.duckdb") as store:
+            load_simulation(store, sim_dir, datetime.now(UTC))
+            issues, documents = issue_documents(store)
+            issue_failures = store.issue_failure_ids()
+    return issues, documents, issue_families(issue_failures, failure_families)
 
 
 def seed_summary(seed: int, evaluation: Evaluation) -> str:

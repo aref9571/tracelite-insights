@@ -712,3 +712,126 @@ def test_simulate_series_gives_one_series_per_application_and_environment():
     assert all(len(series.counts) == 96 for series in series_list)
     assert truth.start == end - timedelta(days=4)
     assert len(truth.incidents) == 10
+
+
+def load_simulated_database(simulated_dir, database):
+    runner.invoke(app, ["load", str(simulated_dir), "--database", str(database)])
+
+
+def test_related_command_stores_the_groups_and_reports_counts(simulated_dir, tmp_path):
+    database = tmp_path / "insights.duckdb"
+    load_simulated_database(simulated_dir, database)
+
+    result = runner.invoke(app, ["related", "--threshold", "0.5", "--database", str(database)])
+
+    assert result.exit_code == 0
+    with Store(database) as store:
+        groups = store.related_groups("tfidf")
+        issue_count = len(store.issues())
+    grouped = sum(len(group.issue_ids) for group in groups)
+    assert groups
+    assert all(group.threshold == 0.5 for group in groups)
+    assert (
+        f"Stored {len(groups)} related groups with {grouped} of {issue_count} issues "
+        f"at threshold 0.5 in {database}"
+    ) in result.stdout
+
+
+def test_related_command_twice_replaces_the_earlier_groups(simulated_dir, tmp_path):
+    database = tmp_path / "insights.duckdb"
+    load_simulated_database(simulated_dir, database)
+    runner.invoke(app, ["related", "--threshold", "0.1", "--database", str(database)])
+
+    runner.invoke(app, ["related", "--threshold", "0.95", "--database", str(database)])
+
+    with Store(database) as store:
+        assert all(group.threshold == 0.95 for group in store.related_groups("tfidf"))
+
+
+def test_related_command_uses_the_chosen_threshold_by_default(simulated_dir, tmp_path):
+    database = tmp_path / "insights.duckdb"
+    load_simulated_database(simulated_dir, database)
+
+    result = runner.invoke(app, ["related", "--database", str(database)])
+
+    assert result.exit_code == 0
+    assert f"at threshold {cli.RELATED_THRESHOLD:g}" in result.stdout
+
+
+def test_related_command_reports_an_empty_database(tmp_path):
+    database = tmp_path / "insights.duckdb"
+    with Store(database) as store:
+        store.create_schema()
+
+    result = runner.invoke(app, ["related", "--database", str(database)])
+
+    assert result.exit_code == 0
+    assert f"No issues in {database}; nothing to compare" in result.stdout
+
+
+def test_related_command_reports_a_missing_database(tmp_path):
+    database = tmp_path / "missing.duckdb"
+
+    result = runner.invoke(app, ["related", "--database", str(database)])
+
+    assert result.exit_code == 1
+    assert f"Error: database {database} does not exist" in result.output
+    assert not database.exists()
+
+
+@pytest.mark.parametrize("threshold", ["-0.1", "1.5"])
+def test_related_command_refuses_a_threshold_outside_zero_to_one(threshold, tmp_path):
+    result = runner.invoke(
+        app, ["related", "--threshold", threshold, "--database", str(tmp_path / "x.duckdb")]
+    )
+
+    assert result.exit_code == 2
+
+
+def test_evaluate_related_prints_one_line_per_seed_and_the_sweep_table():
+    result = runner.invoke(app, ["evaluate", "--related", "--seeds", "2,3", "--days", "4"])
+
+    assert result.exit_code == 0
+    lines = result.stdout.splitlines()
+    assert lines[0].startswith(f"Seed 2 at threshold {cli.RELATED_THRESHOLD:g}: precision ")
+    assert lines[1].startswith("Seed 3 at threshold ")
+    assert "related pairs found" in lines[0]
+    assert lines[3] == "| Threshold | Precision | Recall | F1 | Groups | Predicted pairs |"
+    thresholds = [line.split(" | ")[0].strip("| ") for line in lines[5:]]
+    assert thresholds == [f"{value:g}" for value in cli.RELATED_SWEEP]
+
+
+def test_evaluate_related_with_plots_writes_the_related_png(tmp_path):
+    folder = tmp_path / "img"
+
+    result = runner.invoke(
+        app, ["evaluate", "--related", "--seeds", "2", "--days", "4", "--plots", str(folder)]
+    )
+
+    assert result.exit_code == 0
+    assert [path.name for path in folder.iterdir()] == ["related-precision-recall.png"]
+    assert f"Wrote {folder / 'related-precision-recall.png'}" in result.stdout
+
+
+def test_tune_related_prints_the_sweep_and_the_best_threshold():
+    result = runner.invoke(app, ["tune", "--related", "--seeds", "1", "--days", "4"])
+
+    assert result.exit_code == 0
+    lines = result.stdout.splitlines()
+    assert lines[0] == "| Threshold | Precision | Recall | F1 | Groups | Predicted pairs |"
+    assert len(lines) == 2 + len(cli.RELATED_SWEEP) + 2
+    assert lines[-1].startswith("Best mean F1 for related issues on seeds 1: threshold ")
+
+
+def test_chosen_related_threshold_is_part_of_the_sweep():
+    assert cli.RELATED_THRESHOLD in cli.RELATED_SWEEP
+
+
+def test_simulated_issue_documents_know_the_family_of_every_issue():
+    end = datetime(2026, 10, 20, tzinfo=UTC)
+
+    issues, documents, families = cli.simulate_issue_documents(2, 4, end)
+
+    assert len(documents) == len(issues)
+    assert set(families) == {issue.id for issue in issues}
+    assert sum(1 for family in families.values() if family) > 0
