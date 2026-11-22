@@ -4,7 +4,12 @@ import numpy as np
 import pytest
 
 from insights.evaluation.incidents import IncidentWindow
-from insights.evaluation.plots import plot_precision_recall, plot_series_with_alerts
+from insights.evaluation.pairs import RelatedRow
+from insights.evaluation.plots import (
+    plot_precision_recall,
+    plot_related_sweep,
+    plot_series_with_alerts,
+)
 from insights.evaluation.report import ReportRow, Summary
 from insights.series import Series
 
@@ -117,3 +122,17 @@ def test_plots_have_the_same_size_for_different_data(tmp_path):
     plot_series_with_alerts(make_series([9] * 200), np.zeros(200, dtype=bool), [], second)
 
     assert first.read_bytes()[16:24] == second.read_bytes()[16:24]
+
+
+def make_related_row(threshold, precision, recall, f1):
+    summaries = tuple(Summary(value, 0.0) for value in (precision, recall, f1, 2.0, 3.0))
+    return RelatedRow(threshold=threshold, summaries=summaries)
+
+
+def test_related_sweep_plot_creates_a_png_file(tmp_path):
+    rows = [make_related_row(0.1, 0.2, 0.8, 0.32), make_related_row(0.5, 1.0, 0.1, 0.18)]
+    path = tmp_path / "related" / "related.png"
+
+    plot_related_sweep(rows, 0.5, path)
+
+    assert path.read_bytes().startswith(PNG_SIGNATURE)
