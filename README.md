@@ -173,10 +173,20 @@ insights related --threshold 0.2
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--threshold` | `0.2` | Cosine similarity from 0 to 1 at or above which two issues are connected |
+| `--threshold` | `0.2` for `tfidf`, `0.6` for `embeddings` | Cosine similarity from 0 to 1 at or above which two issues are connected |
+| `--method` | `tfidf` | `tfidf`, or `embeddings` (needs the optional extra, see below) |
 | `--database` | `INSIGHTS_DATABASE_PATH` | DuckDB database file; it must already exist |
 
 Each issue becomes one normalised text: the words of its exception type, its messages with ids, numbers, hosts and durations replaced by tokens such as `<num>` and `<host>`, and the `Class.method` names of its application stack frames, taken from its 10 newest events. A TF-IDF vectoriser over single words and word pairs turns the texts into vectors, and the cosine similarity of two vectors says how much wording two issues share. Issues of the same application and environment whose similarity reaches the threshold are connected, and connected issues form a group, also through chains of issues. Each run replaces the earlier groups in the `related_groups` table; issues without a similar partner are not stored.
+
+The `embeddings` method replaces the TF-IDF vectors with sentence embeddings from the model `all-MiniLM-L6-v2`. It is optional, because it needs PyTorch and a model download of about 90 MB, and it is not used in CI:
+
+```bash
+pip install -e ".[embeddings]"
+insights related --method embeddings
+```
+
+Without the extra, the command stops and prints this install command. On the simulated data both methods reach about the same F1 (see [docs/evaluation.md](docs/evaluation.md)), so `tfidf` stays the default; the reasoning is in [docs/decisions/0001-related-issue-method.md](docs/decisions/0001-related-issue-method.md). `insights evaluate --related` and `insights tune --related` also take `--method`; with `--plots` the embedding plot is written to `related-precision-recall-embeddings.png`.
 
 ## Evaluating detectors
 
