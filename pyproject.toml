@@ -26,6 +26,9 @@ dev = [
     "pytest-cov>=7.1",
     "ruff>=0.17",
 ]
+embeddings = [
+    "sentence-transformers>=6.3",
+]
 
 [project.scripts]
 insights = "insights.cli:app"

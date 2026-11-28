@@ -1,4 +1,5 @@
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -755,7 +756,7 @@ def test_related_command_uses_the_chosen_threshold_by_default(simulated_dir, tmp
     result = runner.invoke(app, ["related", "--database", str(database)])
 
     assert result.exit_code == 0
-    assert f"at threshold {cli.RELATED_THRESHOLD:g}" in result.stdout
+    assert f"at threshold {cli.RELATED_THRESHOLDS['tfidf']:g}" in result.stdout
 
 
 def test_related_command_reports_an_empty_database(tmp_path):
@@ -793,7 +794,9 @@ def test_evaluate_related_prints_one_line_per_seed_and_the_sweep_table():
 
     assert result.exit_code == 0
     lines = result.stdout.splitlines()
-    assert lines[0].startswith(f"Seed 2 at threshold {cli.RELATED_THRESHOLD:g}: precision ")
+    assert lines[0].startswith(
+        f"Seed 2 at threshold {cli.RELATED_THRESHOLDS['tfidf']:g}: precision "
+    )
     assert lines[1].startswith("Seed 3 at threshold ")
     assert "related pairs found" in lines[0]
     assert lines[3] == "| Threshold | Precision | Recall | F1 | Groups | Predicted pairs |"
@@ -823,8 +826,107 @@ def test_tune_related_prints_the_sweep_and_the_best_threshold():
     assert lines[-1].startswith("Best mean F1 for related issues on seeds 1: threshold ")
 
 
-def test_chosen_related_threshold_is_part_of_the_sweep():
-    assert cli.RELATED_THRESHOLD in cli.RELATED_SWEEP
+class WordEncoder:
+    def encode(self, sentences):
+        return [[1.0, float("connection" in sentence)] for sentence in sentences]
+
+
+@pytest.fixture
+def embeddings_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+
+
+def test_related_command_with_embeddings_but_without_the_extra_says_how_to_install_it(
+    embeddings_missing, simulated_dir, tmp_path
+):
+    database = tmp_path / "insights.duckdb"
+    load_simulated_database(simulated_dir, database)
+
+    result = runner.invoke(app, ["related", "--method", "embeddings", "--database", str(database)])
+
+    assert result.exit_code == 1
+    assert "Error: the embeddings method needs the optional extra" in result.output
+    assert 'pip install -e ".[embeddings]"' in result.output
+    with Store(database) as store:
+        assert store.related_groups("embeddings") == []
+
+
+@pytest.mark.parametrize("command", ["evaluate", "tune"])
+def test_evaluating_embeddings_without_the_extra_says_how_to_install_it(
+    embeddings_missing, command
+):
+    result = runner.invoke(
+        app, [command, "--related", "--method", "embeddings", "--seeds", "2", "--days", "4"]
+    )
+
+    assert result.exit_code == 1
+    assert "Error: the embeddings method needs the optional extra" in result.output
+    assert 'pip install -e ".[embeddings]"' in result.output
+
+
+@pytest.mark.parametrize("command", [["related"], ["evaluate", "--related"], ["tune", "--related"]])
+def test_unknown_related_method_is_refused(command):
+    result = runner.invoke(app, [*command, "--method", "word2vec"])
+
+    assert result.exit_code == 1
+    assert "Error: unknown method 'word2vec'; choose one of: tfidf, embeddings" in result.output
+
+
+def test_related_command_with_embeddings_stores_groups_under_that_method(
+    monkeypatch, simulated_dir, tmp_path
+):
+    monkeypatch.setattr(cli.embeddings, "load_model", WordEncoder)
+    database = tmp_path / "insights.duckdb"
+    load_simulated_database(simulated_dir, database)
+
+    result = runner.invoke(app, ["related", "--method", "embeddings", "--database", str(database)])
+
+    assert result.exit_code == 0
+    assert f"at threshold {cli.RELATED_THRESHOLDS['embeddings']:g}" in result.stdout
+    with Store(database) as store:
+        assert store.related_groups("embeddings")
+        assert store.related_groups("tfidf") == []
+
+
+def test_evaluate_related_with_embeddings_uses_its_own_threshold_and_plot(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli.embeddings, "load_model", WordEncoder)
+    folder = tmp_path / "img"
+
+    result = runner.invoke(
+        app,
+        ["evaluate", "--related", "--method", "embeddings", "--seeds", "2", "--days", "4"]
+        + ["--plots", str(folder)],
+    )
+
+    assert result.exit_code == 0
+    threshold = cli.RELATED_THRESHOLDS["embeddings"]
+    assert result.stdout.startswith(f"Seed 2 at threshold {threshold:g}: precision ")
+    assert [path.name for path in folder.iterdir()] == ["related-precision-recall-embeddings.png"]
+
+
+def test_tune_related_with_embeddings_loads_the_model_once(monkeypatch):
+    loads = []
+
+    def counting_load_model():
+        loads.append(1)
+        return WordEncoder()
+
+    monkeypatch.setattr(cli.embeddings, "load_model", counting_load_model)
+
+    result = runner.invoke(
+        app, ["tune", "--related", "--method", "embeddings", "--seeds", "1,6", "--days", "4"]
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout.splitlines()[-1].startswith(
+        "Best mean F1 for related issues on seeds 1,6: threshold "
+    )
+    assert loads == [1]
+
+
+@pytest.mark.parametrize("method", ["tfidf", "embeddings"])
+def test_chosen_related_threshold_of_each_method_is_part_of_the_sweep(method):
+    assert cli.RELATED_THRESHOLDS[method] in cli.RELATED_SWEEP
 
 
 def test_simulated_issue_documents_know_the_family_of_every_issue():

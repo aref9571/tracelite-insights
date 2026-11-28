@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,6 +6,7 @@ from typing import Annotated
 from uuid import UUID
 
 import httpx
+import numpy as np
 import typer
 
 from insights import __version__
@@ -49,7 +50,7 @@ from insights.evaluation.report import (
     summarise,
 )
 from insights.loader import load_simulation
-from insights.related import tfidf
+from insights.related import embeddings, tfidf
 from insights.related.groups import issue_documents, related_groups
 from insights.series import Series, event_period, hourly_counts
 from insights.simulator.scenarios import MINIMUM_DAYS, default_catalogue
@@ -81,8 +82,13 @@ SWEEP_THRESHOLDS = {
     "isolation": tuple(round(0.025 * step, 3) for step in range(13)),
 }
 CHOSEN_THRESHOLDS = {"zscore": 4.5, "seasonal": 4.5, "isolation": 0.225}
-RELATED_THRESHOLD = 0.2
-RELATED_PLOT_FILE = "related-precision-recall.png"
+RELATED_METHODS = (tfidf.METHOD, embeddings.METHOD)
+RELATED_THRESHOLDS = {tfidf.METHOD: 0.2, embeddings.METHOD: 0.6}
+RELATED_PLOT_FILES = {
+    tfidf.METHOD: "related-precision-recall.png",
+    embeddings.METHOD: "related-precision-recall-embeddings.png",
+}
+SimilarityFunction = Callable[[Sequence[str]], np.ndarray]
 
 
 @app.callback()
@@ -220,14 +226,25 @@ def detect_command(
 @app.command("related")
 def related_command(
     threshold: Annotated[
-        float,
-        typer.Option(min=0.0, max=1.0, help="Cosine similarity at or above which issues connect."),
-    ] = RELATED_THRESHOLD,
+        float | None,
+        typer.Option(
+            min=0.0,
+            max=1.0,
+            help="Cosine similarity at or above which issues connect. "
+            "Defaults to the tuned threshold of the method.",
+        ),
+    ] = None,
+    method: Annotated[
+        str, typer.Option(help=f"Similarity method: {', '.join(RELATED_METHODS)}.")
+    ] = tfidf.METHOD,
     database: Annotated[
         Path | None,
         typer.Option(help="DuckDB database file. Defaults to INSIGHTS_DATABASE_PATH."),
     ] = None,
 ) -> None:
+    check_related_method(method)
+    if threshold is None:
+        threshold = RELATED_THRESHOLDS[method]
     database_path = database or get_settings().database_path
     if not database_path.exists():
         typer.echo(f"Error: database {database_path} does not exist", err=True)
@@ -238,9 +255,9 @@ def related_command(
         if not issues:
             typer.echo(f"No issues in {database_path}; nothing to compare")
             return
-        similarity = tfidf.similarity_matrix(documents)
-        groups = related_groups(issues, similarity, threshold, tfidf.METHOD)
-        store.replace_related_groups(tfidf.METHOD, groups)
+        similarity = similarity_function(method)(documents)
+        groups = related_groups(issues, similarity, threshold, method)
+        store.replace_related_groups(method, groups)
     grouped = sum(len(group.issue_ids) for group in groups)
     typer.echo(
         f"Stored {len(groups)} related groups with {grouped} of {len(issues)} issues "
@@ -271,8 +288,12 @@ def evaluate_command(
     related: Annotated[
         bool, typer.Option("--related", help="Evaluate related-issue groups instead.")
     ] = False,
+    method: Annotated[
+        str, typer.Option(help=f"Similarity method for --related: {', '.join(RELATED_METHODS)}.")
+    ] = tfidf.METHOD,
 ) -> None:
     check_detector(detector)
+    check_related_method(method)
     try:
         seed_list = parse_seeds(seeds)
     except ValueError as error:
@@ -280,7 +301,7 @@ def evaluate_command(
         raise typer.Exit(1) from error
     end_hour = start_of_hour(end.replace(tzinfo=UTC))
     if related:
-        evaluate_related(seed_list, days, end_hour, plots)
+        evaluate_related(seed_list, days, end_hour, plots, method)
         return
     simulations = [simulate_series(seed, days, end_hour) for seed in seed_list]
     evaluations = []
@@ -313,8 +334,12 @@ def tune_command(
     related: Annotated[
         bool, typer.Option("--related", help="Tune the related-issue threshold instead.")
     ] = False,
+    method: Annotated[
+        str, typer.Option(help=f"Similarity method for --related: {', '.join(RELATED_METHODS)}.")
+    ] = tfidf.METHOD,
 ) -> None:
     check_detector(detector)
+    check_related_method(method)
     try:
         seed_list = parse_seeds(seeds)
     except ValueError as error:
@@ -322,7 +347,7 @@ def tune_command(
         raise typer.Exit(1) from error
     end_hour = start_of_hour(end.replace(tzinfo=UTC))
     if related:
-        tune_related(seed_list, days, end_hour)
+        tune_related(seed_list, days, end_hour, method)
         return
     simulations = [simulate_series(seed, days, end_hour) for seed in seed_list]
     rows = sweep_rows(detector, simulations)
@@ -363,24 +388,29 @@ def dispersion_command(
 
 
 def evaluate_related(
-    seed_list: list[int], days: int, end_hour: datetime, plots: Path | None
+    seed_list: list[int], days: int, end_hour: datetime, plots: Path | None, method: str
 ) -> None:
+    similarity = similarity_function(method)
+    threshold = RELATED_THRESHOLDS[method]
     sweeps = []
     for seed in seed_list:
-        sweep = simulate_related_sweep(seed, days, end_hour)
-        typer.echo(related_seed_summary(seed, sweep))
+        sweep = simulate_related_sweep(seed, days, end_hour, similarity, method)
+        typer.echo(related_seed_summary(seed, sweep, threshold))
         sweeps.append(sweep)
     rows = related_rows(sweeps)
     typer.echo("")
     typer.echo(related_table(rows), nl=False)
     if plots is not None:
-        path = plots / RELATED_PLOT_FILE
-        plot_related_sweep(rows, RELATED_THRESHOLD, path)
+        path = plots / RELATED_PLOT_FILES[method]
+        plot_related_sweep(rows, threshold, path)
         typer.echo(f"Wrote {path}")
 
 
-def tune_related(seed_list: list[int], days: int, end_hour: datetime) -> None:
-    rows = related_rows([simulate_related_sweep(seed, days, end_hour) for seed in seed_list])
+def tune_related(seed_list: list[int], days: int, end_hour: datetime, method: str) -> None:
+    similarity = similarity_function(method)
+    rows = related_rows(
+        [simulate_related_sweep(seed, days, end_hour, similarity, method) for seed in seed_list]
+    )
     best = best_related_row(rows)
     typer.echo(related_table(rows), nl=False)
     typer.echo("")
@@ -391,12 +421,12 @@ def tune_related(seed_list: list[int], days: int, end_hour: datetime) -> None:
     )
 
 
-def related_seed_summary(seed: int, sweep: list[RelatedEvaluation]) -> str:
-    chosen = next(point for point in sweep if point.threshold == RELATED_THRESHOLD)
+def related_seed_summary(seed: int, sweep: list[RelatedEvaluation], threshold: float) -> str:
+    chosen = next(point for point in sweep if point.threshold == threshold)
     pairs = chosen.pairs
     related_count = pairs.true_positives + pairs.false_negatives
     return (
-        f"Seed {seed} at threshold {RELATED_THRESHOLD:g}: precision {pairs.precision:.2f}, "
+        f"Seed {seed} at threshold {threshold:g}: precision {pairs.precision:.2f}, "
         f"recall {pairs.recall:.2f}, F1 {pairs.f1:.2f}, "
         f"{pairs.true_positives} of {related_count} related pairs found, "
         f"{pairs.false_positives} wrong pairs in {chosen.groups} groups"
@@ -417,6 +447,26 @@ def dispersion_table(measured: dict[tuple, list]) -> str:
         ]
         lines.append(f"| {' / '.join(key)} | " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
+
+
+def check_related_method(name: str) -> None:
+    if name not in RELATED_METHODS:
+        typer.echo(
+            f"Error: unknown method {name!r}; choose one of: {', '.join(RELATED_METHODS)}",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+
+def similarity_function(method: str) -> SimilarityFunction:
+    if method == tfidf.METHOD:
+        return tfidf.similarity_matrix
+    try:
+        model = embeddings.load_model()
+    except embeddings.EmbeddingError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(1) from error
+    return lambda documents: embeddings.similarity_matrix(documents, model)
 
 
 def check_detector(name: str) -> None:
@@ -488,10 +538,11 @@ def simulate_series(seed: int, days: int, end: datetime) -> tuple[list[Series], 
     return series_list, truth
 
 
-def simulate_related_sweep(seed: int, days: int, end: datetime) -> list[RelatedEvaluation]:
+def simulate_related_sweep(
+    seed: int, days: int, end: datetime, similarity: SimilarityFunction, method: str
+) -> list[RelatedEvaluation]:
     issues, documents, families = simulate_issue_documents(seed, days, end)
-    similarity = tfidf.similarity_matrix(documents)
-    return related_sweep(issues, similarity, families, RELATED_SWEEP, tfidf.METHOD)
+    return related_sweep(issues, similarity(documents), families, RELATED_SWEEP, method)
 
 
 def simulate_issue_documents(
