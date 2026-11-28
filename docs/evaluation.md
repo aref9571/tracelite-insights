@@ -334,3 +334,89 @@ Observations:
 - **Low thresholds over-merge through chains.** Connected components are transitive: if A is similar to B and B to C, then A and C are in one group even when A and C have nothing in common. At 0.15 on seed 2, one group in `checkout-service` production holds 7 issues of three families and one unrelated failure, because database, payment and message broker errors share words such as `connection` and `timed out after` and the frame `OrderService.placeOrder`. One more issue in a chain adds a wrong pair with every member, so the predicted pairs grow from 13 at 0.2 to about 40 at 0.15 and 83 at 0.1, while recall rises much more slowly.
 - **The 5 wrong pairs at 0.2** come from three groups: `ProductNotFoundException` with `RedisConnectionFailureException` (both pass through `ProductService.findBySku`), `IllegalStateException` with `IllegalArgumentException` in the checkout cart (both thrown through `CartController`), and the message broker issue `AmqpConnectException`, which shares the frame `OrderService.placeOrder` with the payment read timeout, joins the three payment gateway issues and adds 3 wrong pairs at once.
 - **The misses are pairs whose wording differs**, for example `InvalidTokenException` and `SignatureException` of the signing key rotation, or `HttpServerErrorException$BadGateway` and `IOException: Premature EOF` of the image CDN. Their link is the root cause, which is not in the words. Day 16 compares sentence embeddings, which can relate words with a similar meaning, on the same pairs.
+
+## Sentence embeddings compared with TF-IDF
+
+TF-IDF only sees shared words. A sentence-embedding model maps a text to a vector that is close to the vectors of texts with a similar meaning, so it could relate `InvalidTokenException` and `SignatureException` although they share no word. `insights related --method embeddings` uses the model `sentence-transformers/all-MiniLM-L6-v2` (384 dimensions) on the same documents as TF-IDF and the same cosine similarity, grouping and pairwise metric. Only the similarity matrix changes. The model comes from the optional extra `[embeddings]` and is never installed in CI.
+
+### Setup
+
+- Same documents, same 43 issues per seed, same sweep (0.1 to 0.9), same grouping inside one application and environment.
+- The threshold of each method is tuned on seeds 1, 6, 7, 8 and 9 and reported on seeds 2 to 5, as for TF-IDF. The cosine similarities of the two methods are on different scales, so each method has its own threshold: 0.2 for TF-IDF and 0.6 for embeddings.
+- The longest document has 85 model tokens and the model reads up to 256, so no document is cut.
+- Run on one Windows 11 computer with 20 logical CPUs and Python 3.14.3 (sentence-transformers 6.3.0, transformers 5.24.1, torch 2.15.0, scikit-learn 1.9.1), CPU only:
+
+```bash
+pip install -e ".[embeddings]"
+insights tune --related --method embeddings --seeds 1,6,7,8,9
+insights evaluate --related --method embeddings --seeds 2,3,4,5 --plots docs/img
+```
+
+### Choosing the embedding threshold
+
+| Threshold | Precision | Recall | F1 | Groups | Predicted pairs |
+|--:|--:|--:|--:|--:|--:|
+| 0.1 to 0.3 | 0.12 ± 0.00 | 0.95 ± 0.00 | 0.21 ± 0.00 | 6.00 ± 0.00 | 159.00 ± 0.00 |
+| 0.35 | 0.13 ± 0.00 | 0.95 ± 0.00 | 0.22 ± 0.00 | 6.00 ± 0.00 | 150.00 ± 0.00 |
+| 0.4 | 0.15 ± 0.00 | 0.95 ± 0.00 | 0.26 ± 0.00 | 6.00 ± 0.00 | 128.60 ± 1.34 |
+| 0.45 | 0.15 ± 0.00 | 0.95 ± 0.00 | 0.26 ± 0.00 | 6.00 ± 0.00 | 126.00 ± 0.00 |
+| 0.5 | 0.17 ± 0.00 | 0.85 ± 0.00 | 0.29 ± 0.00 | 6.00 ± 0.00 | 98.00 ± 0.00 |
+| 0.55 | 0.35 ± 0.00 | 0.70 ± 0.00 | 0.47 ± 0.00 | 8.00 ± 0.00 | 40.00 ± 0.00 |
+| 0.6 | 0.60 ± 0.00 | 0.45 ± 0.00 | 0.51 ± 0.00 | 9.00 ± 0.00 | 15.00 ± 0.00 |
+| 0.65 | 0.83 ± 0.00 | 0.25 ± 0.00 | 0.38 ± 0.00 | 6.00 ± 0.00 | 6.00 ± 0.00 |
+| 0.7 | 0.75 ± 0.00 | 0.15 ± 0.00 | 0.25 ± 0.00 | 4.00 ± 0.00 | 4.00 ± 0.00 |
+| 0.75 to 0.9 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+
+The best mean F1 is at 0.6 (0.51).
+
+### Results on seeds 2 to 5
+
+| Threshold | Precision | Recall | F1 | Groups | Predicted pairs |
+|--:|--:|--:|--:|--:|--:|
+| 0.1 to 0.3 | 0.12 ± 0.00 | 0.95 ± 0.00 | 0.21 ± 0.00 | 6.00 ± 0.00 | 159.00 ± 0.00 |
+| 0.35 | 0.13 ± 0.00 | 0.95 ± 0.00 | 0.22 ± 0.00 | 6.00 ± 0.00 | 150.00 ± 0.00 |
+| 0.4 | 0.15 ± 0.00 | 0.95 ± 0.00 | 0.26 ± 0.00 | 6.00 ± 0.00 | 128.75 ± 1.50 |
+| 0.45 | 0.15 ± 0.00 | 0.95 ± 0.00 | 0.26 ± 0.00 | 6.00 ± 0.00 | 126.00 ± 0.00 |
+| 0.5 | 0.17 ± 0.00 | 0.85 ± 0.00 | 0.29 ± 0.00 | 6.00 ± 0.00 | 98.00 ± 0.00 |
+| 0.55 | 0.35 ± 0.00 | 0.70 ± 0.00 | 0.47 ± 0.00 | 8.00 ± 0.00 | 40.00 ± 0.00 |
+| 0.6 | 0.58 ± 0.03 | 0.43 ± 0.05 | 0.49 ± 0.05 | 9.00 ± 0.00 | 14.50 ± 1.00 |
+| 0.65 | 0.83 ± 0.00 | 0.25 ± 0.00 | 0.38 ± 0.00 | 6.00 ± 0.00 | 6.00 ± 0.00 |
+| 0.7 | 0.75 ± 0.00 | 0.15 ± 0.00 | 0.25 ± 0.00 | 4.00 ± 0.00 | 4.00 ± 0.00 |
+| 0.75 to 0.9 | 1.00 ± 0.00 | 0.10 ± 0.00 | 0.18 ± 0.00 | 2.00 ± 0.00 | 2.00 ± 0.00 |
+
+![Pairwise precision, recall and F1 of the embedding method over the threshold sweep](img/related-precision-recall-embeddings.png)
+
+The plot is drawn from the means of this table (two decimals), not from the full-precision values of the run.
+
+### Side by side at the chosen thresholds, seeds 2 to 5
+
+| Method | Threshold | Precision | Recall | F1 | Related pairs found | Wrong pairs |
+|:--|--:|--:|--:|--:|--:|--:|
+| TF-IDF | 0.2 | 0.62 ± 0.00 | 0.40 ± 0.00 | 0.48 ± 0.00 | 8 of 20 | 5 |
+| Embeddings | 0.6 | 0.58 ± 0.03 | 0.43 ± 0.05 | 0.49 ± 0.05 | 7 to 9 of 20 | 6 |
+
+Embeddings give 9 of 20 pairs with 6 wrong pairs on seeds 2, 3 and 4 and 7 of 20 with 6 wrong pairs on seed 5.
+
+### Cost
+
+Measured in the same run on the computer above (the time includes simulating the data, which both methods need, and for embeddings loading the model; the memory is the peak of the whole Python process):
+
+| | TF-IDF | Embeddings |
+|:--|--:|--:|
+| `insights evaluate --related`, 4 seeds | 19.5 s | 52.0 s |
+| `insights tune --related`, 5 seeds | 24.0 s | 131.2 s |
+| Peak memory of the process | 317 to 321 MB | 753 to 764 MB |
+| Extra install | none | `sentence-transformers` with PyTorch |
+| Model download | none | about 90 MB, once |
+
+These numbers describe one computer and one run; they are rough and only the ratios between the two columns carry meaning.
+
+### Conclusion
+
+- **On this data the two methods are equal.** The F1 of 0.49 ± 0.05 for embeddings and 0.48 for TF-IDF differ by much less than the spread over the seeds, and both find fewer than half of the related pairs.
+- **Embeddings are less stable.** Seed 5 gives F1 0.42 with embeddings and the same 0.48 as every other seed with TF-IDF. The failure catalogue is the same on every seed, so the variation can only come from the variable parts of the messages (the cause was not investigated further). At its chosen threshold TF-IDF gives identical results on all four seeds.
+- **Embeddings do not separate the families sharply.** Below 0.5 they put 6 groups with 126 to 159 predicted pairs together, for 20 truly related pairs, so many unrelated issues score high. The F1 is best at 0.6 and drops quickly on either side (0.47 at 0.55, 0.38 at 0.65).
+- **The cost is much higher**: about 2.7 times the time, 2.4 times the memory, a large extra dependency and a model download.
+- The tuning and report seeds use the same fixed failure catalogue (see Related issues), so this is a comparison on one small catalogue of 43 failure types, not a general ranking of the two methods. On real error text with more varied wording the result could differ.
+
+Decision: TF-IDF stays the default. The embedding method stays available as an optional extra. See [the decision record](decisions/0001-related-issue-method.md).
