@@ -59,7 +59,10 @@ def handle_problem(request: Request, error: ProblemError) -> JSONResponse:
 
 def handle_validation_error(request: Request, error: RequestValidationError) -> JSONResponse:
     errors = sorted(
-        ({"field": field_name(item["loc"]), "message": item["msg"]} for item in error.errors()),
+        (
+            {"field": field_name(item["loc"]), "message": error_message(item)}
+            for item in error.errors()
+        ),
         key=lambda item: (item["field"], item["message"]),
     )
     return problem_response(
