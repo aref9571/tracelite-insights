@@ -15,7 +15,8 @@ In development.
 | Spike detection | In progress |
 | Related-issue analysis | In progress |
 | Evaluation against simulated incidents | In progress |
-| REST API and dashboard | Planned |
+| REST API | Done |
+| Dashboard | Planned |
 
 ## Requirements
 
@@ -56,7 +57,8 @@ Settings are read from environment variables with the prefix `INSIGHTS_`, or fro
 | `INSIGHTS_TRACELITE_MANAGEMENT_KEY` | none | TraceLite management key for reading issues and events |
 | `INSIGHTS_TRACELITE_INGESTION_KEYS` | `{}` | JSON object mapping each application name to its TraceLite ingestion key |
 | `INSIGHTS_DATABASE_PATH` | `data/insights.duckdb` | Path of the DuckDB database file |
-| `INSIGHTS_API_KEY` | none | Key that protects the Insights REST API |
+| `INSIGHTS_API_KEY` | none | Key that protects the Insights REST API, at least 32 characters |
+| `INSIGHTS_ALLOW_NO_AUTH` | `false` | Set to `true` to run the REST API without a key for a local demo; ignored when `INSIGHTS_API_KEY` is set |
 | `INSIGHTS_REQUEST_TIMEOUT_SECONDS` | `10` | Timeout for requests to TraceLite, greater than zero |
 
 ## Simulated data
@@ -96,13 +98,14 @@ insights load data/sim-1/
 
 The loader groups events into issues the way TraceLite does: one issue per application, environment and fingerprint, where the fingerprint is a SHA-256 hash of the exception type and the `class.method` names of the stack frames (see TraceLite's ADR 0002). Issue and event ids are UUIDs derived from that content, so loading the same folder again adds nothing. Without TraceLite there is no receive time, so `received_at` is the event's `occurredAt`.
 
-The database has five tables:
+The database has six tables:
 
 - `issues`: one row per issue, with its occurrence count and first and last seen times.
 - `events`: one row per event, linked to its issue by `issue_id`.
 - `sim_event_failures`: the failure type behind each simulated event, used only for evaluation.
 - `anomalies`: the hours flagged by `insights detect`.
 - `related_groups`: the groups of related issues found by `insights related`.
+- `related_similarities`: the similarity of every pair of issues in the same related group.
 
 ## Sending simulated events to TraceLite
 
@@ -177,7 +180,7 @@ insights related --threshold 0.2
 | `--method` | `tfidf` | `tfidf`, or `embeddings` (needs the optional extra, see below) |
 | `--database` | `INSIGHTS_DATABASE_PATH` | DuckDB database file; it must already exist |
 
-Each issue becomes one normalised text: the words of its exception type, its messages with ids, numbers, hosts and durations replaced by tokens such as `<num>` and `<host>`, and the `Class.method` names of its application stack frames, taken from its 10 newest events. A TF-IDF vectoriser over single words and word pairs turns the texts into vectors, and the cosine similarity of two vectors says how much wording two issues share. Issues of the same application and environment whose similarity reaches the threshold are connected, and connected issues form a group, also through chains of issues. Each run replaces the earlier groups in the `related_groups` table; issues without a similar partner are not stored.
+Each issue becomes one normalised text: the words of its exception type, its messages with ids, numbers, hosts and durations replaced by tokens such as `<num>` and `<host>`, and the `Class.method` names of its application stack frames, taken from its 10 newest events. A TF-IDF vectoriser over single words and word pairs turns the texts into vectors, and the cosine similarity of two vectors says how much wording two issues share. Issues of the same application and environment whose similarity reaches the threshold are connected, and connected issues form a group, also through chains of issues. Each run replaces the earlier groups of the same method in the `related_groups` table, and the similarity of every pair of issues inside a group in `related_similarities`; issues without a similar partner are not stored.
 
 The `embeddings` method replaces the TF-IDF vectors with sentence embeddings from the model `all-MiniLM-L6-v2`. It is optional, because it needs PyTorch and a model download of about 90 MB, and it is not used in CI:
 
@@ -231,3 +234,50 @@ insights dispersion --seeds 2,3,4,5 --days 56
 ```
 
 `--seeds`, `--days` and `--end` have the same meaning and defaults as in `insights evaluate`. [docs/statistics.md](docs/statistics.md) explains the statistics behind the detectors and the metrics.
+
+## REST API
+
+`insights serve` starts a JSON API over the stored results:
+
+```bash
+export INSIGHTS_API_KEY="<a random key of at least 32 characters>"
+insights serve --host 127.0.0.1 --port 8000
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--host` | `127.0.0.1` | Address to listen on |
+| `--port` | `8000` | Port to listen on |
+| `--database` | `INSIGHTS_DATABASE_PATH` | DuckDB database file |
+
+The service refuses to start without `INSIGHTS_API_KEY`, or with a key shorter than 32 characters. For a local demo only, `INSIGHTS_ALLOW_NO_AUTH=true` starts it without a key and logs a warning. Every `/api/v1` request needs the key in the `X-API-Key` header:
+
+```bash
+curl -H "X-API-Key: $INSIGHTS_API_KEY" \
+  "http://127.0.0.1:8000/api/v1/anomalies?detector=zscore&limit=20"
+```
+
+| Method and path | Parameters | Response |
+|---|---|---|
+| `GET /api/v1/series` | `application`, `environment` (required); `from`, `to` (whole hours with an offset, at most 90 days apart; default the last 7 days of data); `detector` (default `zscore`) | Hourly error counts of one series and the anomalies of the detector in that period |
+| `GET /api/v1/anomalies` | `detector`, `from`, `to` (all optional); `limit` from 1 to 500 (default 100) | Anomalies, newest first |
+| `GET /api/v1/issues/{id}/related` | `method` (default `tfidf`) | The other issues of the issue's related group with their similarity, most similar first; an empty list when the issue has no group |
+| `GET /health/live` | none | `{"status": "UP"}` while the process runs |
+| `GET /health/ready` | none | `{"status": "UP"}` when the database can be opened and has its tables, otherwise `503` |
+
+The health endpoints need no key. JSON fields use camelCase. Every error is an RFC 9457 problem detail (`application/problem+json`) with `type`, `title`, `status`, `detail` and `instance`, in the same style as TraceLite:
+
+```json
+{
+  "type": "about:blank",
+  "title": "Invalid request",
+  "status": 400,
+  "detail": "The request contains invalid fields.",
+  "instance": "/api/v1/anomalies",
+  "errors": [
+    { "field": "limit", "message": "Input should be less than or equal to 500" }
+  ]
+}
+```
+
+A missing or wrong key gives `401` with a `WWW-Authenticate: ApiKey header="X-API-Key"` header, an unknown issue or series `404`, a missing or empty database `503`, and an unexpected failure `500` with the detail "An unexpected error occurred." Responses never contain stack traces or the rejected values. The API opens the database read-only for each request, so `insights detect` and `insights related` can update it between requests. The interactive OpenAPI page is at `/docs`.
