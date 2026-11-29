@@ -68,6 +68,7 @@ from insights.store import Store
 from insights.sync import sync
 from insights.tracelite_client import TraceLiteClient, TraceLiteConnectionError, TraceLiteError
 from insights.web.app import create_app
+from insights.web.security import SecurityConfigurationError
 
 app = typer.Typer(no_args_is_help=True)
 
@@ -402,7 +403,12 @@ def serve_command(
     settings = get_settings()
     if database is not None:
         settings = settings.model_copy(update={"database_path": database})
-    uvicorn.run(create_app(settings), host=host, port=port)
+    try:
+        web_app = create_app(settings)
+    except SecurityConfigurationError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(1) from error
+    uvicorn.run(web_app, host=host, port=port)
 
 
 def evaluate_related(

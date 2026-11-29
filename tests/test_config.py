@@ -23,6 +23,7 @@ def test_defaults_are_used_when_nothing_is_configured():
     assert settings.tracelite_ingestion_keys == {}
     assert settings.database_path == Path("data/insights.duckdb")
     assert settings.api_key is None
+    assert settings.allow_no_auth is False
     assert settings.request_timeout_seconds == 10.0
 
 
@@ -108,3 +109,9 @@ def test_get_settings_reads_environment_after_cache_clear(monkeypatch):
     get_settings.cache_clear()
     assert get_settings().database_path == Path("second.duckdb")
     assert first.database_path == Path("first.duckdb")
+
+
+def test_allow_no_auth_is_read_from_the_environment(monkeypatch):
+    monkeypatch.setenv("INSIGHTS_ALLOW_NO_AUTH", "true")
+
+    assert Settings().allow_no_auth is True

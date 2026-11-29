@@ -943,3 +943,53 @@ def test_simulated_issue_documents_know_the_family_of_every_issue():
     assert len(documents) == len(issues)
     assert set(families) == {issue.id for issue in issues}
     assert sum(1 for family in families.values() if family) > 0
+
+
+@pytest.fixture
+def served(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("INSIGHTS_API_KEY", raising=False)
+    monkeypatch.delenv("INSIGHTS_ALLOW_NO_AUTH", raising=False)
+    get_settings.cache_clear()
+    calls = []
+    monkeypatch.setattr(cli.uvicorn, "run", lambda app, **options: calls.append((app, options)))
+    yield calls
+    get_settings.cache_clear()
+
+
+def test_serve_command_starts_the_server_with_host_and_port(served, monkeypatch):
+    monkeypatch.setenv("INSIGHTS_API_KEY", "k" * 32)
+
+    result = runner.invoke(app, ["serve", "--host", "0.0.0.0", "--port", "9000"])
+
+    assert result.exit_code == 0
+    [(web_app, options)] = served
+    assert options == {"host": "0.0.0.0", "port": 9000}
+    assert web_app.state.settings.api_key.get_secret_value() == "k" * 32
+
+
+def test_serve_command_uses_the_database_option(served, monkeypatch, tmp_path):
+    monkeypatch.setenv("INSIGHTS_ALLOW_NO_AUTH", "true")
+
+    result = runner.invoke(app, ["serve", "--database", str(tmp_path / "other.duckdb")])
+
+    assert result.exit_code == 0
+    [(web_app, options)] = served
+    assert web_app.state.settings.database_path == tmp_path / "other.duckdb"
+    assert options == {"host": "127.0.0.1", "port": 8000}
+
+
+def test_serve_command_refuses_to_start_without_an_api_key(served):
+    result = runner.invoke(app, ["serve"])
+
+    assert result.exit_code == 1
+    assert "INSIGHTS_API_KEY is not set" in result.stderr
+    assert served == []
+
+
+@pytest.mark.parametrize("port", ["0", "65536"])
+def test_serve_command_refuses_a_port_outside_the_valid_range(served, port):
+    result = runner.invoke(app, ["serve", "--port", port])
+
+    assert result.exit_code == 2
+    assert served == []

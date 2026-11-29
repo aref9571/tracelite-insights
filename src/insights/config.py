@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     tracelite_ingestion_keys: dict[str, SecretStr] = Field(default_factory=dict)
     database_path: Path = Path("data/insights.duckdb")
     api_key: SecretStr | None = None
+    allow_no_auth: bool = False
     request_timeout_seconds: float = Field(default=10.0, gt=0)
 
 
