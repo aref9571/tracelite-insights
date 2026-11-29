@@ -85,3 +85,12 @@ class RelatedGroup(BaseModel):
     method: str
     threshold: float
     issue_ids: tuple[UUID, ...]
+
+
+class RelatedSimilarity(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    method: str
+    issue_id: UUID
+    related_issue_id: UUID
+    similarity: float

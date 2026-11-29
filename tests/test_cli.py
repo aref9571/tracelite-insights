@@ -729,9 +729,15 @@ def test_related_command_stores_the_groups_and_reports_counts(simulated_dir, tmp
     with Store(database) as store:
         groups = store.related_groups("tfidf")
         issue_count = len(store.issues())
+        similarity_count = store.connection.execute(
+            "SELECT count(*) FROM related_similarities"
+        ).fetchone()[0]
     grouped = sum(len(group.issue_ids) for group in groups)
     assert groups
     assert all(group.threshold == 0.5 for group in groups)
+    assert similarity_count == sum(
+        len(group.issue_ids) * (len(group.issue_ids) - 1) for group in groups
+    )
     assert (
         f"Stored {len(groups)} related groups with {grouped} of {issue_count} issues "
         f"at threshold 0.5 in {database}"

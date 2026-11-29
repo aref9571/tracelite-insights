@@ -8,6 +8,7 @@ from uuid import UUID
 import httpx
 import numpy as np
 import typer
+import uvicorn
 
 from insights import __version__
 from insights.config import Settings, get_settings
@@ -51,7 +52,7 @@ from insights.evaluation.report import (
 )
 from insights.loader import load_simulation
 from insights.related import embeddings, tfidf
-from insights.related.groups import issue_documents, related_groups
+from insights.related.groups import group_similarities, issue_documents, related_groups
 from insights.series import Series, event_period, hourly_counts
 from insights.simulator.scenarios import MINIMUM_DAYS, default_catalogue
 from insights.simulator.sender import (
@@ -66,6 +67,7 @@ from insights.simulator.truth import TRUTH_FILE, write_jsonl, write_simulation
 from insights.store import Store
 from insights.sync import sync
 from insights.tracelite_client import TraceLiteClient, TraceLiteConnectionError, TraceLiteError
+from insights.web.app import create_app
 
 app = typer.Typer(no_args_is_help=True)
 
@@ -257,7 +259,8 @@ def related_command(
             return
         similarity = similarity_function(method)(documents)
         groups = related_groups(issues, similarity, threshold, method)
-        store.replace_related_groups(method, groups)
+        similarities = group_similarities(issues, similarity, groups)
+        store.replace_related_groups(method, groups, similarities)
     grouped = sum(len(group.issue_ids) for group in groups)
     typer.echo(
         f"Stored {len(groups)} related groups with {grouped} of {len(issues)} issues "
@@ -385,6 +388,21 @@ def dispersion_command(
         for series in series_list:
             measured.setdefault(series.key, []).append(dispersion(series, truth.incidents))
     typer.echo(dispersion_table(measured), nl=False)
+
+
+@app.command("serve")
+def serve_command(
+    host: Annotated[str, typer.Option(help="Address to listen on.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(min=1, max=65535, help="Port to listen on.")] = 8000,
+    database: Annotated[
+        Path | None,
+        typer.Option(help="DuckDB database file. Defaults to INSIGHTS_DATABASE_PATH."),
+    ] = None,
+) -> None:
+    settings = get_settings()
+    if database is not None:
+        settings = settings.model_copy(update={"database_path": database})
+    uvicorn.run(create_app(settings), host=host, port=port)
 
 
 def evaluate_related(

@@ -1,5 +1,6 @@
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Self
@@ -7,7 +8,7 @@ from uuid import UUID
 
 import duckdb
 
-from insights.domain import Anomaly, Event, Issue, RelatedGroup
+from insights.domain import Anomaly, Event, Issue, RelatedGroup, RelatedSimilarity
 
 ROWS_PER_INSERT = 500
 
@@ -65,12 +66,31 @@ CREATE_RELATED_GROUPS_TABLE = (
     "PRIMARY KEY (method, issue_id))"
 )
 
+CREATE_RELATED_SIMILARITIES_TABLE = (
+    "CREATE TABLE IF NOT EXISTS related_similarities ("
+    "method VARCHAR NOT NULL, "
+    "issue_id UUID NOT NULL, "
+    "related_issue_id UUID NOT NULL, "
+    "similarity DOUBLE NOT NULL, "
+    "PRIMARY KEY (method, issue_id, related_issue_id))"
+)
+
+TABLE_NAMES = (
+    "issues",
+    "events",
+    "sim_event_failures",
+    "anomalies",
+    "related_groups",
+    "related_similarities",
+)
+
 SCHEMA_STATEMENTS = (
     CREATE_ISSUES_TABLE,
     CREATE_EVENTS_TABLE,
     CREATE_SIM_EVENT_FAILURES_TABLE,
     CREATE_ANOMALIES_TABLE,
     CREATE_RELATED_GROUPS_TABLE,
+    CREATE_RELATED_SIMILARITIES_TABLE,
     "CREATE INDEX IF NOT EXISTS events_issue_id_idx ON events (issue_id)",
     "CREATE INDEX IF NOT EXISTS events_occurred_at_idx ON events (occurred_at)",
 )
@@ -90,6 +110,8 @@ ISSUE_COLUMNS = (
     "synced_at",
 )
 
+ISSUE_READ_COLUMNS = ISSUE_COLUMNS[:-1]
+
 EVENT_COLUMNS = (
     "id",
     "issue_id",
@@ -108,6 +130,8 @@ ANOMALY_COLUMNS = ("detector", "series_key", "hour", "count", "expected", "score
 
 RELATED_GROUP_COLUMNS = ("group_id", "issue_id", "threshold", "method")
 
+RELATED_SIMILARITY_COLUMNS = ("method", "issue_id", "related_issue_id", "similarity")
+
 SAMPLE_EVENTS_QUERY = (
     f"SELECT {', '.join(EVENT_COLUMNS)} FROM ("
     "SELECT *, row_number() OVER (PARTITION BY issue_id ORDER BY occurred_at DESC, id) AS rank "
@@ -120,8 +144,8 @@ ISSUE_UPSERT_ACTION = "ON CONFLICT (id) DO UPDATE SET " + ", ".join(
 
 
 class Store:
-    def __init__(self, path: Path | str) -> None:
-        self.connection = duckdb.connect(str(path))
+    def __init__(self, path: Path | str, read_only: bool = False) -> None:
+        self.connection = duckdb.connect(str(path), read_only=read_only)
         self.connection.execute("SET TimeZone = 'UTC'")
 
     def __enter__(self) -> Self:
@@ -136,6 +160,11 @@ class Store:
     def create_schema(self) -> None:
         for statement in SCHEMA_STATEMENTS:
             self.connection.execute(statement)
+
+    def missing_tables(self) -> list[str]:
+        rows = self.connection.execute("SELECT table_name FROM duckdb_tables()").fetchall()
+        existing = {name for (name,) in rows}
+        return [name for name in TABLE_NAMES if name not in existing]
 
     def upsert_issues(self, issues: Sequence[Issue], synced_at: datetime) -> int:
         if synced_at.tzinfo is None:
@@ -158,17 +187,102 @@ class Store:
         rows = [anomaly_row(anomaly) for anomaly in anomalies]
         return self.replace_rows("anomalies", "detector", detector, ANOMALY_COLUMNS, rows)
 
-    def replace_related_groups(self, method: str, groups: Sequence[RelatedGroup]) -> int:
+    def replace_related_groups(
+        self,
+        method: str,
+        groups: Sequence[RelatedGroup],
+        similarities: Sequence[RelatedSimilarity],
+    ) -> int:
         check_related_groups(method, groups)
-        rows = [row for group in groups for row in related_group_rows(group)]
-        return self.replace_rows("related_groups", "method", method, RELATED_GROUP_COLUMNS, rows)
+        check_related_similarities(method, groups, similarities)
+        group_rows = [row for group in groups for row in related_group_rows(group)]
+        similarity_rows = [related_similarity_row(similarity) for similarity in similarities]
+        with self.transaction():
+            written = self.delete_and_write(
+                "related_groups", "method", method, RELATED_GROUP_COLUMNS, group_rows
+            )
+            self.delete_and_write(
+                "related_similarities",
+                "method",
+                method,
+                RELATED_SIMILARITY_COLUMNS,
+                similarity_rows,
+            )
+        return written
 
     def issues(self) -> list[Issue]:
-        columns = [column for column in ISSUE_COLUMNS if column != "synced_at"]
         rows = self.connection.execute(
-            f"SELECT {', '.join(columns)} FROM issues ORDER BY application, environment, id"
+            f"SELECT {', '.join(ISSUE_READ_COLUMNS)} FROM issues "
+            "ORDER BY application, environment, id"
         ).fetchall()
-        return [Issue(**dict(zip(columns, row, strict=True))) for row in rows]
+        return [issue_from_row(row) for row in rows]
+
+    def issue(self, issue_id: UUID) -> Issue | None:
+        row = self.connection.execute(
+            f"SELECT {', '.join(ISSUE_READ_COLUMNS)} FROM issues WHERE id = ?", [issue_id]
+        ).fetchone()
+        return None if row is None else issue_from_row(row)
+
+    def series_keys(self) -> list[tuple[str, str]]:
+        rows = self.connection.execute(
+            "SELECT DISTINCT application, environment FROM issues ORDER BY application, environment"
+        ).fetchall()
+        return [tuple(row) for row in rows]
+
+    def anomalies(
+        self,
+        detector: str | None = None,
+        series_key: Sequence[str] | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int | None = None,
+    ) -> list[Anomaly]:
+        filters = [
+            ("detector = ?", detector),
+            ("series_key = ?", None if series_key is None else list(series_key)),
+            ("hour >= ?", start),
+            ("hour < ?", end),
+        ]
+        conditions = [condition for condition, value in filters if value is not None]
+        parameters = [value for _, value in filters if value is not None]
+        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        sql = (
+            f"SELECT {', '.join(ANOMALY_COLUMNS)} FROM anomalies{where} "
+            "ORDER BY hour DESC, score DESC, detector, series_key"
+        )
+        if limit is not None:
+            if limit < 1:
+                raise ValueError("limit must be at least 1")
+            sql += " LIMIT ?"
+            parameters.append(limit)
+        rows = self.connection.execute(sql, parameters).fetchall()
+        return [Anomaly(**dict(zip(ANOMALY_COLUMNS, row, strict=True))) for row in rows]
+
+    def related_group(self, method: str, issue_id: UUID) -> RelatedGroup | None:
+        row = self.connection.execute(
+            "SELECT group_id, threshold, list(issue_id ORDER BY issue_id) FROM related_groups "
+            "WHERE method = ? AND group_id = ("
+            "SELECT group_id FROM related_groups WHERE method = ? AND issue_id = ?) "
+            "GROUP BY group_id, threshold",
+            [method, method, issue_id],
+        ).fetchone()
+        if row is None:
+            return None
+        group_id, threshold, issue_ids = row
+        return RelatedGroup(
+            group_id=group_id, method=method, threshold=threshold, issue_ids=tuple(issue_ids)
+        )
+
+    def related_issues(self, method: str, issue_id: UUID) -> list[tuple[Issue, float]]:
+        issue_columns = ", ".join(f"issues.{column}" for column in ISSUE_READ_COLUMNS)
+        rows = self.connection.execute(
+            f"SELECT {issue_columns}, related_similarities.similarity FROM related_similarities "
+            "JOIN issues ON issues.id = related_similarities.related_issue_id "
+            "WHERE related_similarities.method = ? AND related_similarities.issue_id = ? "
+            "ORDER BY related_similarities.similarity DESC, issues.id",
+            [method, issue_id],
+        ).fetchall()
+        return [(issue_from_row(row[:-1]), row[-1]) for row in rows]
 
     def sample_events(self, limit_per_issue: int) -> dict[UUID, list[Event]]:
         if limit_per_issue < 1:
@@ -225,15 +339,19 @@ class Store:
         columns: Sequence[str],
         rows: Sequence[Sequence[Any]],
     ) -> int:
-        self.connection.begin()
-        try:
-            self.connection.execute(f"DELETE FROM {table} WHERE {key_column} = ?", [key])
-            written = self.write_rows(table, columns, rows, "")
-        except Exception:
-            self.connection.rollback()
-            raise
-        self.connection.commit()
-        return written
+        with self.transaction():
+            return self.delete_and_write(table, key_column, key, columns, rows)
+
+    def delete_and_write(
+        self,
+        table: str,
+        key_column: str,
+        key: str,
+        columns: Sequence[str],
+        rows: Sequence[Sequence[Any]],
+    ) -> int:
+        self.connection.execute(f"DELETE FROM {table} WHERE {key_column} = ?", [key])
+        return self.write_rows(table, columns, rows, "")
 
     def insert_rows(
         self,
@@ -242,14 +360,18 @@ class Store:
         rows: Sequence[Sequence[Any]],
         conflict_action: str,
     ) -> int:
+        with self.transaction():
+            return self.write_rows(table, columns, rows, conflict_action)
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
         self.connection.begin()
         try:
-            written = self.write_rows(table, columns, rows, conflict_action)
+            yield
         except Exception:
             self.connection.rollback()
             raise
         self.connection.commit()
-        return written
 
     def write_rows(
         self,
@@ -328,6 +450,10 @@ def anomaly_row(anomaly: Anomaly) -> tuple[Any, ...]:
     )
 
 
+def issue_from_row(row: Sequence[Any]) -> Issue:
+    return Issue(**dict(zip(ISSUE_READ_COLUMNS, row, strict=True)))
+
+
 def event_from_row(row: Sequence[Any]) -> Event:
     values = dict(zip(EVENT_COLUMNS, row, strict=True))
     if values["context"] is not None:
@@ -348,3 +474,26 @@ def related_group_rows(group: RelatedGroup) -> list[tuple[Any, ...]]:
     return [
         (group.group_id, issue_id, group.threshold, group.method) for issue_id in group.issue_ids
     ]
+
+
+def check_related_similarities(
+    method: str, groups: Sequence[RelatedGroup], similarities: Sequence[RelatedSimilarity]
+) -> None:
+    other_methods = {similarity.method for similarity in similarities} - {method}
+    if other_methods:
+        raise ValueError(f"Expected only {method!r} similarities, got {sorted(other_methods)}")
+    group_of = {issue_id: group.group_id for group in groups for issue_id in group.issue_ids}
+    for similarity in similarities:
+        first_group = group_of.get(similarity.issue_id)
+        second_group = group_of.get(similarity.related_issue_id)
+        if first_group is None or first_group != second_group:
+            raise ValueError("A similarity links issues outside one related group")
+
+
+def related_similarity_row(similarity: RelatedSimilarity) -> tuple[Any, ...]:
+    return (
+        similarity.method,
+        similarity.issue_id,
+        similarity.related_issue_id,
+        similarity.similarity,
+    )

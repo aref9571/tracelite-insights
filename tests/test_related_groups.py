@@ -4,10 +4,11 @@ from uuid import uuid4
 import numpy as np
 import pytest
 
-from insights.domain import Event, Issue, IssueStatus
+from insights.domain import Event, Issue, IssueStatus, RelatedGroup
 from insights.related.groups import (
     UnionFind,
     connected_indices,
+    group_similarities,
     issue_documents,
     related_groups,
 )
@@ -159,3 +160,38 @@ def test_issue_documents_build_one_document_per_stored_issue(tmp_path):
         "connection to <host> refused order repository save"
     )
     assert by_id[lonely.id] == "java lang illegal state exception cart <num> is empty"
+
+
+def test_group_similarities_gives_both_directions_of_every_pair_in_a_group():
+    issues = [make_issue() for _ in range(4)]
+    similarity = chain_similarity()
+    group = RelatedGroup(
+        group_id=1, method="tfidf", threshold=0.4, issue_ids=(issues[0].id, issues[1].id)
+    )
+
+    similarities = group_similarities(issues, similarity, [group])
+
+    assert [
+        (item.issue_id, item.related_issue_id, item.similarity, item.method)
+        for item in similarities
+    ] == [
+        (issues[0].id, issues[1].id, 0.5, "tfidf"),
+        (issues[1].id, issues[0].id, 0.5, "tfidf"),
+    ]
+
+
+def test_group_similarities_covers_members_that_are_linked_only_through_others():
+    issues = [make_issue() for _ in range(4)]
+    group = RelatedGroup(
+        group_id=1, method="tfidf", threshold=0.4, issue_ids=tuple(issue.id for issue in issues[:3])
+    )
+
+    similarities = group_similarities(issues, chain_similarity(), [group])
+
+    pairs = {(item.issue_id, item.related_issue_id): item.similarity for item in similarities}
+    assert len(pairs) == 6
+    assert pairs[(issues[0].id, issues[2].id)] == pytest.approx(0.1)
+
+
+def test_group_similarities_is_empty_without_groups():
+    assert group_similarities([make_issue()], np.ones((1, 1)), []) == []

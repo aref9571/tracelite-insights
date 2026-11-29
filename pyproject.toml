@@ -18,6 +18,8 @@ dependencies = [
     "pytz>=2026.5",
     "matplotlib>=3.11",
     "scikit-learn>=1.9",
+    "fastapi>=0.165",
+    "uvicorn>=0.55",
 ]
 
 [project.optional-dependencies]
@@ -25,6 +27,7 @@ dev = [
     "pytest>=9.1",
     "pytest-cov>=7.1",
     "ruff>=0.17",
+    "httpx2>=2.16",
 ]
 embeddings = [
     "sentence-transformers>=6.3",

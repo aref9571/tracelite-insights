@@ -2,7 +2,7 @@ from collections.abc import Sequence
 
 import numpy as np
 
-from insights.domain import Issue, RelatedGroup
+from insights.domain import Issue, RelatedGroup, RelatedSimilarity
 from insights.related.normalise import issue_document
 from insights.store import Store
 
@@ -60,6 +60,24 @@ def related_groups(
             issue_ids=tuple(issues[index].id for index in members),
         )
         for group_id, members in enumerate(components, start=1)
+    ]
+
+
+def group_similarities(
+    issues: Sequence[Issue], similarity: np.ndarray, groups: Sequence[RelatedGroup]
+) -> list[RelatedSimilarity]:
+    index_of = {issue.id: index for index, issue in enumerate(issues)}
+    return [
+        RelatedSimilarity(
+            method=group.method,
+            issue_id=first,
+            related_issue_id=second,
+            similarity=float(similarity[index_of[first], index_of[second]]),
+        )
+        for group in groups
+        for first in group.issue_ids
+        for second in group.issue_ids
+        if first != second
     ]
 
 

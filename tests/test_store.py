@@ -6,7 +6,7 @@ import duckdb
 import pytest
 
 from insights import store as store_module
-from insights.domain import Anomaly, Event, Issue, IssueStatus, RelatedGroup
+from insights.domain import Anomaly, Event, Issue, IssueStatus, RelatedGroup, RelatedSimilarity
 from insights.store import ROWS_PER_INSERT, Store
 
 FIRST_SEEN = datetime(2026, 10, 1, 8, 0, tzinfo=UTC)
@@ -80,6 +80,7 @@ def test_create_schema_creates_tables_and_indexes(store):
         ("events",),
         ("issues",),
         ("related_groups",),
+        ("related_similarities",),
         ("sim_event_failures",),
     ]
     assert indexes == [("events_issue_id_idx",), ("events_occurred_at_idx",)]
@@ -422,7 +423,7 @@ def test_replace_related_groups_stores_one_row_per_issue(store):
     first = make_group(sorted([uuid4(), uuid4()]))
     second = make_group(sorted([uuid4(), uuid4(), uuid4()]), group_id=2)
 
-    written = store.replace_related_groups("tfidf", [first, second])
+    written = store.replace_related_groups("tfidf", [first, second], [])
 
     assert written == 5
     assert count_rows(store, "related_groups") == 5
@@ -431,25 +432,25 @@ def test_replace_related_groups_stores_one_row_per_issue(store):
 
 def test_related_groups_round_trip_every_field(store):
     group = make_group(sorted([uuid4(), uuid4()]), group_id=7, threshold=0.35)
-    store.replace_related_groups("tfidf", [group])
+    store.replace_related_groups("tfidf", [group], [])
 
     assert store.related_groups("tfidf") == [group]
 
 
 def test_replace_related_groups_removes_earlier_groups_of_the_same_method(store):
-    store.replace_related_groups("tfidf", [make_group([uuid4(), uuid4()])])
+    store.replace_related_groups("tfidf", [make_group([uuid4(), uuid4()])], [])
     newer = make_group(sorted([uuid4(), uuid4()]), threshold=0.6)
 
-    store.replace_related_groups("tfidf", [newer])
+    store.replace_related_groups("tfidf", [newer], [])
 
     assert store.related_groups("tfidf") == [newer]
 
 
 def test_replace_related_groups_keeps_groups_of_other_methods(store):
     other = make_group(sorted([uuid4(), uuid4()]), method="embeddings")
-    store.replace_related_groups("embeddings", [other])
+    store.replace_related_groups("embeddings", [other], [])
 
-    store.replace_related_groups("tfidf", [])
+    store.replace_related_groups("tfidf", [], [])
 
     assert store.related_groups("embeddings") == [other]
     assert store.related_groups("tfidf") == []
@@ -457,7 +458,7 @@ def test_replace_related_groups_keeps_groups_of_other_methods(store):
 
 def test_replace_related_groups_rejects_groups_of_another_method(store):
     with pytest.raises(ValueError, match="embeddings"):
-        store.replace_related_groups("tfidf", [make_group([uuid4()], method="embeddings")])
+        store.replace_related_groups("tfidf", [make_group([uuid4()], method="embeddings")], [])
 
 
 def test_replace_related_groups_rejects_an_issue_in_two_groups(store):
@@ -465,4 +466,188 @@ def test_replace_related_groups_rejects_an_issue_in_two_groups(store):
     groups = [make_group([shared, uuid4()]), make_group([shared, uuid4()], group_id=2)]
 
     with pytest.raises(ValueError, match="more than one"):
-        store.replace_related_groups("tfidf", groups)
+        store.replace_related_groups("tfidf", groups, [])
+
+
+def make_similarity(issue_id, related_issue_id, similarity=0.5, method="tfidf"):
+    return RelatedSimilarity(
+        method=method, issue_id=issue_id, related_issue_id=related_issue_id, similarity=similarity
+    )
+
+
+def store_group_with_similarities(store, issues, similarities):
+    group = make_group([issue.id for issue in issues])
+    store.upsert_issues(issues, SYNCED_AT)
+    store.replace_related_groups("tfidf", [group], similarities)
+    return group
+
+
+def test_replace_related_groups_stores_the_similarities(store):
+    first, second = uuid4(), uuid4()
+    similarities = [make_similarity(first, second, 0.4), make_similarity(second, first, 0.4)]
+
+    store.replace_related_groups("tfidf", [make_group([first, second])], similarities)
+
+    assert sorted(fetch_all(store, "SELECT * FROM related_similarities")) == sorted(
+        [("tfidf", first, second, 0.4), ("tfidf", second, first, 0.4)]
+    )
+
+
+def test_replace_related_groups_removes_earlier_similarities_of_the_same_method(store):
+    first, second = uuid4(), uuid4()
+    store.replace_related_groups(
+        "tfidf", [make_group([first, second])], [make_similarity(first, second)]
+    )
+
+    store.replace_related_groups("tfidf", [], [])
+
+    assert count_rows(store, "related_similarities") == 0
+
+
+def test_replace_related_groups_rejects_similarities_of_another_method(store):
+    first, second = uuid4(), uuid4()
+    similarity = make_similarity(first, second, method="embeddings")
+
+    with pytest.raises(ValueError, match="embeddings"):
+        store.replace_related_groups("tfidf", [make_group([first, second])], [similarity])
+
+
+def test_replace_related_groups_rejects_a_similarity_between_two_groups(store):
+    first, second = make_group([uuid4(), uuid4()]), make_group([uuid4(), uuid4()], group_id=2)
+    similarity = make_similarity(first.issue_ids[0], second.issue_ids[0])
+
+    with pytest.raises(ValueError, match="outside one related group"):
+        store.replace_related_groups("tfidf", [first, second], [similarity])
+
+
+def test_replace_related_groups_rejects_a_similarity_of_an_ungrouped_issue(store):
+    group = make_group([uuid4(), uuid4()])
+
+    with pytest.raises(ValueError, match="outside one related group"):
+        store.replace_related_groups("tfidf", [group], [make_similarity(uuid4(), uuid4())])
+
+
+def test_failed_similarity_write_keeps_the_earlier_groups(store, monkeypatch):
+    earlier = make_group(sorted([uuid4(), uuid4()]))
+    store.replace_related_groups("tfidf", [earlier], [])
+    first, second = uuid4(), uuid4()
+    broken = make_similarity(first, second).model_copy(update={"similarity": None})
+
+    with pytest.raises(duckdb.Error):
+        store.replace_related_groups("tfidf", [make_group([first, second])], [broken])
+
+    assert store.related_groups("tfidf") == [earlier]
+
+
+def test_missing_tables_is_empty_after_create_schema(store):
+    assert store.missing_tables() == []
+
+
+def test_missing_tables_lists_every_table_of_an_empty_database(tmp_path):
+    with Store(tmp_path / "empty.duckdb") as empty:
+        assert empty.missing_tables() == list(store_module.TABLE_NAMES)
+
+
+def test_read_only_store_reads_but_cannot_write(tmp_path):
+    path = tmp_path / "insights.duckdb"
+    issue = make_issue()
+    with Store(path) as writable:
+        writable.create_schema()
+        writable.upsert_issues([issue], SYNCED_AT)
+
+    with Store(path, read_only=True) as read_only:
+        assert read_only.issues() == [issue]
+        with pytest.raises(duckdb.Error):
+            read_only.upsert_issues([make_issue()], SYNCED_AT)
+
+
+def test_issue_returns_the_stored_issue_or_none(store):
+    issue = make_issue()
+    store.upsert_issues([issue], SYNCED_AT)
+
+    assert store.issue(issue.id) == issue
+    assert store.issue(uuid4()) is None
+
+
+def test_series_keys_lists_each_application_and_environment_once(store):
+    store.upsert_issues([make_issue(), make_issue(), make_issue(environment="staging")], SYNCED_AT)
+
+    assert store.series_keys() == [
+        ("checkout-service", "production"),
+        ("checkout-service", "staging"),
+    ]
+
+
+def test_anomalies_returns_every_anomaly_newest_first(store):
+    older = make_anomaly()
+    newer = make_anomaly(hour=FIRST_SEEN + timedelta(hours=1))
+    store.replace_anomalies("zscore", [older, newer])
+
+    assert store.anomalies() == [newer, older]
+
+
+def test_anomalies_of_the_same_hour_are_ordered_by_score(store):
+    low = make_anomaly(score=5.0)
+    high = make_anomaly(series_key=("catalog-service", "production"), score=9.0)
+    store.replace_anomalies("zscore", [low, high])
+
+    assert store.anomalies() == [high, low]
+
+
+def test_anomalies_filters_by_detector_series_and_period(store):
+    hours = [FIRST_SEEN + timedelta(hours=offset) for offset in range(4)]
+    zscore = [make_anomaly(hour=hour) for hour in hours]
+    other_series = make_anomaly(series_key=("catalog-service", "production"), hour=hours[1])
+    seasonal = make_anomaly(detector="seasonal", hour=hours[1])
+    store.replace_anomalies("zscore", [*zscore, other_series])
+    store.replace_anomalies("seasonal", [seasonal])
+
+    found = store.anomalies(
+        detector="zscore",
+        series_key=("checkout-service", "production"),
+        start=hours[1],
+        end=hours[3],
+    )
+
+    assert found == [zscore[2], zscore[1]]
+
+
+def test_anomalies_returns_at_most_limit_rows(store):
+    anomalies = [make_anomaly(hour=FIRST_SEEN + timedelta(hours=offset)) for offset in range(5)]
+    store.replace_anomalies("zscore", anomalies)
+
+    assert store.anomalies(limit=2) == [anomalies[4], anomalies[3]]
+
+
+def test_anomalies_rejects_a_limit_below_one(store):
+    with pytest.raises(ValueError, match="at least 1"):
+        store.anomalies(limit=0)
+
+
+def test_related_group_returns_the_group_of_the_issue(store):
+    group = make_group(sorted([uuid4(), uuid4()]), group_id=3, threshold=0.25)
+    store.replace_related_groups("tfidf", [make_group([uuid4(), uuid4()]), group], [])
+
+    assert store.related_group("tfidf", group.issue_ids[1]) == group
+
+
+def test_related_group_is_none_for_an_ungrouped_issue_or_another_method(store):
+    group = make_group([uuid4(), uuid4()])
+    store.replace_related_groups("tfidf", [group], [])
+
+    assert store.related_group("tfidf", uuid4()) is None
+    assert store.related_group("embeddings", group.issue_ids[0]) is None
+
+
+def test_related_issues_returns_the_other_members_most_similar_first(store):
+    first, second, third = make_issue(), make_issue(), make_issue()
+    similarities = [
+        make_similarity(first.id, second.id, 0.3),
+        make_similarity(first.id, third.id, 0.7),
+        make_similarity(second.id, first.id, 0.3),
+    ]
+    store_group_with_similarities(store, [first, second, third], similarities)
+
+    assert store.related_issues("tfidf", first.id) == [(third, 0.7), (second, 0.3)]
+    assert store.related_issues("tfidf", third.id) == []
+    assert store.related_issues("embeddings", first.id) == []
