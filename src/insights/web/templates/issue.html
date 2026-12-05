@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}{{ issue.exception_type }}{% endblock %}
+{% block content %}
+<h1>Issue {{ issue.exception_type }}</h1>
+<dl class="summary">
+  <dt>Message</dt>
+  <dd>{{ issue.message or "No message" }}</dd>
+  <dt>Application</dt>
+  <dd>{{ issue.application }}</dd>
+  <dt>Environment</dt>
+  <dd>{{ issue.environment }}</dd>
+  <dt>Status</dt>
+  <dd>{{ issue.status.value }}</dd>
+  <dt>Occurrences</dt>
+  <dd>{{ issue.occurrence_count }}</dd>
+  <dt>First seen (UTC)</dt>
+  <dd>{{ issue.first_seen_at | hour }}</dd>
+  <dt>Last seen (UTC)</dt>
+  <dd>{{ issue.last_seen_at | hour }}</dd>
+  <dt>ID</dt>
+  <dd><code>{{ issue.id }}</code></dd>
+</dl>
+<h2>Related issues ({{ method }})</h2>
+{% if related %}
+<p>Group {{ group.group_id }}, similarity threshold {{ group.threshold }}.</p>
+<table>
+  <caption>Issues in the same related group, most similar first</caption>
+  <thead>
+    <tr>
+      <th scope="col">Exception type</th>
+      <th scope="col">Message</th>
+      <th scope="col">Series</th>
+      <th scope="col" class="number">Similarity</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for other, similarity in related %}
+    <tr>
+      <td><a href="/issues/{{ other.id }}">{{ other.exception_type }}</a></td>
+      <td>{{ other.message or "" }}</td>
+      <td>{{ other.application }} / {{ other.environment }}</td>
+      <td class="number">{{ "%.2f" | format(similarity) }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p>No related issues were found with the {{ method }} method.</p>
+{% endif %}
+{% endblock %}

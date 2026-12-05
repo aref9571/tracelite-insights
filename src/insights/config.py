@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     database_path: Path = Path("data/insights.duckdb")
     api_key: SecretStr | None = None
     allow_no_auth: bool = False
+    session_secret: SecretStr | None = None
     request_timeout_seconds: float = Field(default=10.0, gt=0)
 
 

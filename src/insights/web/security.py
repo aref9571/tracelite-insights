@@ -23,6 +23,7 @@ class SecurityConfigurationError(Exception):
 
 
 def check_security_settings(settings: Settings) -> None:
+    check_session_secret(settings)
     if settings.api_key is None:
         if not settings.allow_no_auth:
             raise SecurityConfigurationError(
@@ -36,6 +37,20 @@ def check_security_settings(settings: Settings) -> None:
         raise SecurityConfigurationError(
             f"INSIGHTS_API_KEY must be at least {MINIMUM_KEY_LENGTH} characters long."
         )
+
+
+def check_session_secret(settings: Settings) -> None:
+    secret = settings.session_secret
+    if secret is not None and len(secret.get_secret_value()) < MINIMUM_KEY_LENGTH:
+        raise SecurityConfigurationError(
+            f"INSIGHTS_SESSION_SECRET must be at least {MINIMUM_KEY_LENGTH} characters long."
+        )
+
+
+def session_secret(settings: Settings) -> str:
+    if settings.session_secret is None:
+        return secrets.token_urlsafe(MINIMUM_KEY_LENGTH)
+    return settings.session_secret.get_secret_value()
 
 
 def require_api_key(

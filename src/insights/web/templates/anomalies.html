@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Anomalies{% endblock %}
+{% block content %}
+<h1>Recent anomalies</h1>
+{% if anomalies %}
+<table>
+  <caption>The {{ anomalies | length }} newest anomalies of all detectors (at most {{ limit }}), times in UTC</caption>
+  <thead>
+    <tr>
+      <th scope="col">Time</th>
+      <th scope="col">Series</th>
+      <th scope="col" class="number">Count</th>
+      <th scope="col" class="number">Expected</th>
+      <th scope="col" class="number">Score</th>
+      <th scope="col">Detector</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for anomaly in anomalies %}
+    <tr>
+      <td>{{ anomaly.hour | hour }}</td>
+      <td>{{ anomaly.series_key | join(" / ") }}</td>
+      <td class="number">{{ anomaly.count }}</td>
+      <td class="number">{{ "%.1f" | format(anomaly.expected) }}</td>
+      <td class="number">{{ "%.2f" | format(anomaly.score) }}</td>
+      <td>{{ anomaly.detector }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p>No anomalies are stored yet. Run insights detect first.</p>
+{% endif %}
+{% endblock %}

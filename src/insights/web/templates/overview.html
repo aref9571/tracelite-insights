@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}Overview{% endblock %}
+{% block content %}
+<h1>Overview</h1>
+<form method="get" action="/" class="detector">
+  <label for="detector">Detector</label>
+  <select id="detector" name="detector">
+    {% for name in detectors %}
+    <option value="{{ name }}"{% if name == detector %} selected{% endif %}>{{ name }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit">Show</button>
+</form>
+<h2>Hourly errors, last {{ days }} days</h2>
+{% if charts %}
+<p>Lines show errors per hour; anomalies of the {{ detector }} detector are marked with red triangles. Times are in UTC.</p>
+{% for chart in charts %}
+<section class="series" aria-labelledby="{{ chart.canvas_id }}-title">
+  <h3 id="{{ chart.canvas_id }}-title">{{ chart.application }} / {{ chart.environment }}</h3>
+  <div class="chart">
+    <canvas id="{{ chart.canvas_id }}" role="img" aria-label="Hourly errors of {{ chart.application }} in {{ chart.environment }} with {{ chart.anomalies | length }} anomalies"></canvas>
+  </div>
+  {% if chart.anomalies %}
+  <table>
+    <caption>Anomalies of {{ chart.application }} / {{ chart.environment }}</caption>
+    <thead>
+      <tr>
+        <th scope="col">Time</th>
+        <th scope="col" class="number">Count</th>
+        <th scope="col" class="number">Expected</th>
+        <th scope="col" class="number">Score</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for anomaly in chart.anomalies %}
+      <tr>
+        <td><span class="marker" aria-hidden="true">&#9650;</span> {{ anomaly.hour }}</td>
+        <td class="number">{{ anomaly.count }}</td>
+        <td class="number">{{ "%.1f" | format(anomaly.expected) }}</td>
+        <td class="number">{{ "%.2f" | format(anomaly.score) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No anomalies in this period.</p>
+  {% endif %}
+</section>
+{% endfor %}
+{% else %}
+<p>No events are stored yet. Run insights load or insights sync first.</p>
+{% endif %}
+<h2>Most frequent issues</h2>
+{% if issues %}
+<table>
+  <caption>The {{ issues | length }} issues with the most occurrences</caption>
+  <thead>
+    <tr>
+      <th scope="col">Exception type</th>
+      <th scope="col">Series</th>
+      <th scope="col" class="number">Occurrences</th>
+      <th scope="col">Last seen (UTC)</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for issue in issues %}
+    <tr>
+      <td><a href="/issues/{{ issue.id }}">{{ issue.exception_type }}</a></td>
+      <td>{{ issue.application }} / {{ issue.environment }}</td>
+      <td class="number">{{ issue.occurrence_count }}</td>
+      <td>{{ issue.last_seen_at | hour }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p>No issues are stored yet.</p>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+{% if charts %}
+<script id="series-data" type="application/json">{{ charts | tojson }}</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.6.2/chart.umd.min.js" integrity="sha384-wFIO1nJgUOP2XDesMi2Xqyej8+jLnzOfBrJbdvz7Pp+UI88xOiL08fKFupi2KqR0" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script src="/static/dashboard.js"></script>
+{% endif %}
+{% endblock %}
