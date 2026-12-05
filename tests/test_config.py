@@ -24,6 +24,7 @@ def test_defaults_are_used_when_nothing_is_configured():
     assert settings.database_path == Path("data/insights.duckdb")
     assert settings.api_key is None
     assert settings.allow_no_auth is False
+    assert settings.session_secret is None
     assert settings.request_timeout_seconds == 10.0
 
 
