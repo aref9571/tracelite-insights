@@ -16,7 +16,7 @@ In development.
 | Related-issue analysis | In progress |
 | Evaluation against simulated incidents | In progress |
 | REST API | Done |
-| Dashboard | Planned |
+| Dashboard | Done |
 
 ## Requirements
 
@@ -58,7 +58,8 @@ Settings are read from environment variables with the prefix `INSIGHTS_`, or fro
 | `INSIGHTS_TRACELITE_INGESTION_KEYS` | `{}` | JSON object mapping each application name to its TraceLite ingestion key |
 | `INSIGHTS_DATABASE_PATH` | `data/insights.duckdb` | Path of the DuckDB database file |
 | `INSIGHTS_API_KEY` | none | Key that protects the Insights REST API, at least 32 characters |
-| `INSIGHTS_ALLOW_NO_AUTH` | `false` | Set to `true` to run the REST API without a key for a local demo; ignored when `INSIGHTS_API_KEY` is set |
+| `INSIGHTS_ALLOW_NO_AUTH` | `false` | Set to `true` to run the REST API and the dashboard without a key for a local demo; ignored when `INSIGHTS_API_KEY` is set |
+| `INSIGHTS_SESSION_SECRET` | random at each start | Secret that signs the dashboard login cookie, at least 32 characters; without it every restart logs everyone out |
 | `INSIGHTS_REQUEST_TIMEOUT_SECONDS` | `10` | Timeout for requests to TraceLite, greater than zero |
 
 ## Simulated data
@@ -281,3 +282,15 @@ The health endpoints need no key. JSON fields use camelCase. Every error is an R
 ```
 
 A missing or wrong key gives `401` with a `WWW-Authenticate: ApiKey header="X-API-Key"` header, an unknown issue or series `404`, a missing or empty database `503`, and an unexpected failure `500` with the detail "An unexpected error occurred." Responses never contain stack traces or the rejected values. The API opens the database read-only for each request, so `insights detect` and `insights related` can update it between requests. The interactive OpenAPI page is at `/docs`.
+
+## Dashboard
+
+`insights serve` also serves a small dashboard at `http://127.0.0.1:8000/`. The pages are rendered on the server; only the charts use JavaScript ([Chart.js](https://www.chartjs.org/) 4.6.2 from cdnjs, pinned with a subresource integrity hash).
+
+| Page | Content |
+|---|---|
+| `/` | For every application and environment, a line chart of hourly errors over the last 7 days of data with the anomalies of one detector (default `zscore`) marked as red triangles, a table of those anomalies, and the 20 most frequent issues |
+| `/anomalies` | The 100 newest anomalies of all detectors: time, series, count, expected count, score and detector |
+| `/issues/{id}` | Summary of one issue and its related issues with their similarity (`?method=tfidf` or `embeddings`) |
+
+When `INSIGHTS_API_KEY` is set, the dashboard asks for the same key on a login form at `/login`. After a correct key the server stores a signed session cookie (`HttpOnly`, `SameSite=Lax`, valid for 8 hours); the cookie holds only a logged-in flag, never the key. "Log out" ends the session. Set `INSIGHTS_SESSION_SECRET` to keep sessions valid across restarts. In a local demo with `INSIGHTS_ALLOW_NO_AUTH=true` and no key, the pages open without a login. The session cookie does not open the REST API; API clients always send the `X-API-Key` header. Outside a local machine, run the service behind HTTPS so that the key and the cookie are not sent in clear text.
