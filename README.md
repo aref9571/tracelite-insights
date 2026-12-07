@@ -17,6 +17,7 @@ In development.
 | Evaluation against simulated incidents | In progress |
 | REST API | Done |
 | Dashboard | Done |
+| Container image, Compose demo and CI smoke test | Done |
 
 ## Requirements
 
@@ -294,3 +295,23 @@ A missing or wrong key gives `401` with a `WWW-Authenticate: ApiKey header="X-AP
 | `/issues/{id}` | Summary of one issue and its related issues with their similarity (`?method=tfidf` or `embeddings`) |
 
 When `INSIGHTS_API_KEY` is set, the dashboard asks for the same key on a login form at `/login`. After a correct key the server stores a signed session cookie (`HttpOnly`, `SameSite=Lax`, valid for 8 hours); the cookie holds only a logged-in flag, never the key. "Log out" ends the session. Set `INSIGHTS_SESSION_SECRET` to keep sessions valid across restarts. In a local demo with `INSIGHTS_ALLOW_NO_AUTH=true` and no key, the pages open without a login. The session cookie does not open the REST API; API clients always send the `X-API-Key` header. Outside a local machine, run the service behind HTTPS so that the key and the cookie are not sent in clear text.
+
+## Running with Docker
+
+The image installs the package into a virtual environment in a multi-stage build, runs as a non-root user, checks `/health/live` as its health check and starts `insights serve` on port 8000.
+
+The Compose file runs an offline demo. A one-shot `seed` service simulates 28 days of errors, loads them, runs spike detection and related-issue grouping into a named volume; the `insights` service then serves the API and dashboard from that volume. The seed step is skipped when the volume already holds a database.
+
+```bash
+cp .env.example .env
+```
+
+Set `INSIGHTS_API_KEY` and `INSIGHTS_SESSION_SECRET` in `.env` to random values of at least 32 characters, for example with `openssl rand -hex 32`. Then start the demo:
+
+```bash
+docker compose up --build --detach --wait insights
+```
+
+The service listens on `http://127.0.0.1:8000` (set `INSIGHTS_PORT` in the shell to use another port). Stop it with `docker compose down`, or with `docker compose down --volumes` to delete the demo data as well.
+
+The CI workflow lints the Dockerfile with hadolint and the workflow with actionlint, builds the image, starts the Compose demo and checks that `/api/v1/anomalies` answers `200` with at least one anomaly when the key is sent, and `401` without it.
