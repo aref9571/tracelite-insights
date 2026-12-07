@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -23,3 +26,54 @@ jobs:
         run: ruff check .
       - name: Test
         run: pytest --cov=insights --cov-report=term-missing
+
+  static-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lint Dockerfile
+        run: docker run --rm -i hadolint/hadolint:v2.16.1 < Dockerfile
+      - name: Lint workflows
+        run: docker run --rm -v "${PWD}:/repo" --workdir /repo rhysd/actionlint:1.7.12 -color
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image
+        run: docker build --tag tracelite-insights .
+
+  smoke:
+    needs: docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create environment file
+        run: |
+          cp .env.example .env
+          sed -i "s/^INSIGHTS_API_KEY=.*/INSIGHTS_API_KEY=$(openssl rand -hex 32)/" .env
+          sed -i "s/^INSIGHTS_SESSION_SECRET=.*/INSIGHTS_SESSION_SECRET=$(openssl rand -hex 32)/" .env
+      - name: Validate Compose file
+        run: docker compose config --quiet
+      - name: Start offline demo
+        run: docker compose up --build --detach --wait --wait-timeout 300 insights
+      - name: Call the anomalies endpoint
+        run: |
+          api_key="$(grep '^INSIGHTS_API_KEY=' .env | cut -d= -f2-)"
+          status="$(curl --silent --output anomalies.json --write-out '%{http_code}' \
+            --header "X-API-Key: ${api_key}" \
+            "http://127.0.0.1:8000/api/v1/anomalies?limit=10")"
+          echo "HTTP status ${status}"
+          test "${status}" = "200"
+          jq --exit-status '.items | length > 0' anomalies.json
+      - name: Refuse a request without a key
+        run: |
+          status="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+            "http://127.0.0.1:8000/api/v1/anomalies")"
+          test "${status}" = "401"
+      - name: Show container logs
+        if: failure()
+        run: docker compose logs
+      - name: Stop offline demo
+        if: always()
+        run: docker compose down --volumes
