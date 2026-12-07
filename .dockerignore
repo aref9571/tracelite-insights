@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+.env
+.pytest_cache
+.ruff_cache
+.coverage
+htmlcov
+build
+dist
+data
+docs
+tests
+**/__pycache__
+**/*.egg-info
+*.duckdb
