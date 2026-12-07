@@ -1,0 +1,40 @@
+name: tracelite-insights
+
+services:
+  seed:
+    build: .
+    image: tracelite-insights
+    env_file: .env
+    environment:
+      INSIGHTS_DATABASE_PATH: /app/data/insights.duckdb
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        if [ -f "$${INSIGHTS_DATABASE_PATH}" ]; then
+        echo "Demo data already loaded";
+        else
+        insights simulate --out data/sim
+        && insights load data/sim
+        && insights detect
+        && insights related;
+        fi
+    volumes:
+      - insights-data:/app/data
+
+  insights:
+    build: .
+    image: tracelite-insights
+    env_file: .env
+    environment:
+      INSIGHTS_DATABASE_PATH: /app/data/insights.duckdb
+    ports:
+      - "127.0.0.1:${INSIGHTS_PORT:-8000}:8000"
+    volumes:
+      - insights-data:/app/data
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  insights-data:
